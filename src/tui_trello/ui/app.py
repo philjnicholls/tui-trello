@@ -10,7 +10,8 @@ Motions apply to whatever has focus, so every list, table and scrolling pane mov
     ctrl+d / u  half a page           h / l       out / in (per layout)
     gt / gT     next / previous layout
     /           search Trello         f           filter the cards on screen
-    :           command palette       ?           keys
+    :           command line          ?           keys
+    ctrl+p      command palette
     X           show or hide done checklist items, in every card pane (remembered)
 
 Every key has an id, and `[keys]` in config.toml changes it (see `tui_trello.ui.keymap`).
@@ -46,6 +47,7 @@ from tui_trello.ui import desktop, follow, keymap, keys_compat, markdown, render
 from tui_trello.ui.commands import BoardCommands, CardCommands
 from tui_trello.ui.screens.browser import BrowserScreen
 from tui_trello.ui.screens.card import CardScreen
+from tui_trello.ui.screens.command_line import CommandLineScreen, no_match_text, run_command
 from tui_trello.ui.screens.keys import KeysScreen
 from tui_trello.ui.screens.mywork import MyWorkScreen
 from tui_trello.ui.screens.news import NewsScreen
@@ -71,7 +73,7 @@ MOTIONS = {
 }
 
 # Actions that change the screens under a link preview, so are off while one is up.
-PREVIEW_BLOCKED = {"switch_mode", "cycle_mode", "pick_board", "refresh", "command_palette", "search"}
+PREVIEW_BLOCKED = {"switch_mode", "cycle_mode", "pick_board", "refresh", "command_palette", "command_line", "search"}
 
 
 class TrelloApp(App):
@@ -123,7 +125,8 @@ class TrelloApp(App):
         Binding("home", "motion('top')", "Top", show=False, id="app.top"),
         Binding("ctrl+d,pagedown", "motion('half_down')", "Half page down", show=False, id="app.half_down"),
         Binding("ctrl+u,pageup", "motion('half_up')", "Half page up", show=False, id="app.half_up"),
-        Binding("colon", "command_palette", "Commands", show=False, id="app.commands"),
+        Binding("colon", "command_line", "Commands", show=False, id="app.command_line"),
+        Binding("ctrl+p", "command_palette", "Palette", show=False, id="app.commands"),
         Binding("question_mark", "toggle_help", "Keys", id="app.help"),
         Binding("N", "news", "News", show=False, id="app.news"),
         Binding("slash", "search", "Search", id="app.search"),
@@ -247,6 +250,19 @@ class TrelloApp(App):
         """`/`: search every board on Trello, archived cards too; go to the card chosen."""
         if url := await self.push_screen_wait(SearchScreen()):
             self.action_follow_link(url)
+
+    @work
+    async def action_command_line(self) -> None:
+        """`:`: run any command by its name, over the screen it was pressed on."""
+        screen = self.screen
+        line = CommandLineScreen(screen)
+        key_id = await self.push_screen_wait(line)
+        if key_id is None:
+            return
+        if not key_id:
+            self.notify(no_match_text(line.typed, self.keymap), markup=False)
+        elif self.screen is screen:
+            await run_command(screen, key_id)
 
     def action_toggle_done_check_items(self) -> None:
         """`X`: show or hide the ticked items of every checklist, in every card pane; remembered."""

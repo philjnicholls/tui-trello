@@ -225,3 +225,10 @@ def test_remote_disabled_in_config_makes_no_request(tmp_path, started, monkeypat
 def test_remote_is_on_by_default(started) -> None:
     cli.main(["--demo"])
     assert isinstance(started[0].remote, RemoteFiles)
+
+
+def test_keys_lists_a_keyless_command_as_a_comment(capsys) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["keys"])
+    out = capsys.readouterr().out
+    assert '# card.due_complete = ""' in out and ":card.due_complete" in out

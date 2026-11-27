@@ -15,10 +15,13 @@ or reaching for the mouse.
 
 - Four views: a Miller-column **browser**, a **triage** table, **my work** (your cards by due date) and
   **notifications**, switched with `1` to `4`.
-- Vim-style keys everywhere (`j` `k` `gg` `G` `ctrl+d`), a command palette, and a `?` help that shows the keys for the
-  view you are in. Every key can be changed in `config.toml`.
-- Create, move, archive and delete cards; edit descriptions; comment, reply, react, edit and delete comments; labels,
-  members (join, leave, add, remove), watching, checklists and attachments.
+- Vim-style keys everywhere (`j` `k` `gg` `G` `ctrl+d`), a `:` command line, a command palette, and a `?` help that
+  shows the keys for the view you are in. Every key can be changed in `config.toml`.
+- Create, rename, move, reorder, archive, restore and delete cards; due and start dates (typed as `fri`, `+2w` or
+  `3 dec 17:00`) and marking the due date complete; edit descriptions; comment, reply, react, edit and delete
+  comments; labels, members (join, leave, add, remove), watching, checklists and attachments.
+- A `:` command line, as in vim or tmux: type a command's name (`rename`, `due_complete`) and press enter. Every key
+  has a command, and some commands have no key at all.
 - Search every board on Trello, archived cards too, and filter the cards on screen (`#label`, `@member`, `!overdue`).
 - Follow and preview Trello links from card text, or open one at start-up with `--open`.
 - Unread notification counts, in-app toasts and desktop notifications.
@@ -136,7 +139,8 @@ enter opens its preview; `alt+p` previews any result, and `esc` there comes back
 `--demo` the search runs over the demo's cards (its operators are not interpreted).
 
 `A` archives the current card and `D` deletes it for good, from any view with a card; each asks first, and only `y`
-confirms. An archived card can be found again with `/`, and trello.com can restore it.
+confirms. An archived card can be found again with `/`, and `U` in the browser or triage lists the open board's archived
+cards and restores them.
 
 ## Drafts
 
@@ -248,7 +252,9 @@ can be changed: see [Changing keys](#changing-keys).
 | `/`                    | search every board on Trello, archived cards too; enter opens, `alt+p` previews    |
 | `f`                    | filter the cards on screen: `words #label @member list:name !overdue !due`;        |
 |                        | `esc` clears                                                                       |
-| `:`                    | command palette: jump to any board or card                                         |
+| `:`                    | command line: type a command's name (`card.rename`, or just `rename`), enter runs  |
+|                        | it, tab completes; some commands have no key and are only here                     |
+| `ctrl+p`               | command palette: jump to any board or card (`:commands` too)                       |
 | `b`                    | pick a board                                                                       |
 | `n`                    | new card on the list (triage, my work: pick the list first); the first line is its |
 |                        | name, the lines after it its description                                           |
@@ -267,6 +273,10 @@ can be changed: see [Changing keys](#changing-keys).
 |                        | @mentioning its author                                                             |
 | `R`                    | react to a comment: pick the comment, then an emoji; picking yours takes it off    |
 | `E` `d`                | edit, delete one of your own comments: pick it first; delete asks first            |
+| `T`                    | rename the card                                                                    |
+| `S`                    | dates: set, change or clear the due and start dates; mark the due date complete    |
+| `[` `]` `{` `}`        | move the card up or down its list by one place, or to the top or bottom            |
+| `U`                    | browser, triage: archived cards of the open board; enter restores one              |
 | `A` `D`                | archive the card, delete it for good; both ask first (`y` confirms, not enter)     |
 | `y` `Y`                | copy the link to the card, to one of its comments                                  |
 | `L`                    | follow a link on the card: Trello cards, comments, boards and attachments open     |
@@ -296,6 +306,15 @@ popup.preview = "ctrl+r"          # preview in the links and search popups
 ```
 
 `tui-trello keys` prints every id with the key it has now, as lines to copy into the file, and checks `[keys]`.
+
+### Command line
+
+`:` opens a one-line command line along the bottom of the screen. A command's long name is its key id (`card.rename`,
+`app.quit`); the part after the dot (`rename`, `quit`) works too when no other command on that screen has it, and `-`
+is read as `_`. Typing filters the list above the line, tab completes the highlighted name and enter runs it as its key
+would. Some commands have no default key and are run only from here: `card.due_complete` ticks or unticks a card's due
+date. Give any command a key in `[keys]` (`card.due_complete = "V"`); `tui-trello keys` lists the keyless ones as
+commented lines: remove the `#` and put a key between the quotes (an empty `""` is refused).
 
 - A key is a character (`"A"`, `"?"`, `"/"`) or a key name (`"enter"`, `"escape"`, `"tab"`, `"space"`, `"up"`,
   `"pagedown"`, `"f5"`, `"comma"` for `,`), with `ctrl+`, `alt+`, `shift+`, `meta+` or `super+` in front if you like
@@ -336,7 +355,8 @@ Every id, with its default key:
 | `app.top`                     | `home`                 | Jump to the first row                             |
 | `app.half_down`               | `ctrl+d, pagedown`     | Half a page down                                  |
 | `app.half_up`                 | `ctrl+u, pageup`       | Half a page up                                    |
-| `app.commands`                | `:`                    | Command palette                                   |
+| `app.command_line`            | `:`                    | Command line: run any command by name             |
+| `app.commands`                | `ctrl+p`               | Command palette: jump to a board or card          |
 | `app.help`                    | `?`                    | Show or close the key help                        |
 | `app.news`                    | `N`                    | Show or close the news about tui-trello           |
 | `app.search`                  | `/`                    | Search every board on Trello                      |
@@ -352,6 +372,13 @@ Every id, with its default key:
 | `card.members`                | `M`                    | Put board members on the card or take them off    |
 | `card.join`                   | `J`                    | Join the card, or leave it                        |
 | `card.watch`                  | `w`                    | Watch the card, or stop watching it               |
+| `card.rename`                 | `T`                    | Rename the card                                   |
+| `card.dates`                  | `S`                    | Set, change or clear the due and start dates      |
+| `card.due_complete`           | `none`                 | Mark the due date complete, or not                |
+| `card.move_up`                | `[`                    | Move the card up its list                         |
+| `card.move_down`              | `]`                    | Move the card down its list                       |
+| `card.move_top`               | `{`                    | Move the card to the top of its list              |
+| `card.move_bottom`            | `}`                    | Move the card to the bottom of its list           |
 | `card.attachments`            | `a`                    | Attachments: open, add                            |
 | `card.reply`                  | `C`                    | Reply to a comment                                |
 | `card.react`                  | `R`                    | React to a comment                                |
@@ -368,6 +395,7 @@ Every id, with its default key:
 | `list.new_card`               | `n`                    | Make a new card                                   |
 | `list.open`                   | `l, right`             | Open the card                                     |
 | `board.copy_link`             | `B`                    | Copy the board's link                             |
+| `board.archived`              | `U`                    | Archived cards: browse and restore                |
 | `browser.in`                  | `l, right`             | Into the cards; open a card                       |
 | `browser.out`                 | `h, left`              | Back to the lists                                 |
 | `triage.sort`                 | `s`                    | Cycle the sort                                    |
@@ -387,6 +415,7 @@ Every id, with its default key:
 | `picker.close`                | `esc`                  | Close the popup                                   |
 | `picker.down`                 | `ctrl+j, down, ctrl+n` | Next row                                          |
 | `picker.up`                   | `ctrl+k, up, ctrl+p`   | Previous row                                      |
+| `command_line.complete`       | `tab`                  | Complete the command name                         |
 | `attachments.save`            | `ctrl+s`               | Say how to save the file (open it in the browser) |
 | `editor.cancel`               | `esc`                  | Close the editor (a draft is kept)                |
 | `editor.enter`                | `enter`                | Send (a new line in a description)                |

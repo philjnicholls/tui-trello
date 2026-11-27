@@ -7,13 +7,28 @@ All notable changes to tui-trello are listed here, newest first. The format foll
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-11-26
+## [0.2.0] - 2026-11-27
 
 ### Added
 
 - Card members: join or leave a card (`J`), add or remove board members (`M`); my work follows at once. Watch or
   unwatch a card (`w`), shown with 👀. `M`, `J` and `w` are new default keys: a `[keys]` override that already uses one
   of them is refused, so move it to another key.
+- Due and start dates: `S` sets, changes or clears them (type `fri`, `+2w`, `3 dec 17:00`, `2026-12-03`) and marks the
+  due date complete. A start date shows as `▷` before the due date.
+- Rename a card (`T`).
+- Reorder cards within a list: `]` and `[` move one place down and up, `}` and `{` to the bottom and top.
+- Archived cards: `U` in the browser or triage lists the open board's archived cards and restores them.
+- A `:` command line, as in vim or tmux: type a command's name (`card.rename`, or just `rename`) and press enter.
+  Every key has a command, a command can have no default key (`card.due_complete`, which ticks the due date, is the
+  first) and any command can be given a key in `[keys]`.
+- `T`, `S`, `[`, `]`, `{`, `}` and `U` are new default keys: a `[keys]` override that already uses one of them is
+  refused, so move it to another key.
+
+### Changed
+
+- `:` opens the new command line; the command palette is on `ctrl+p` (`app.commands`). A `[keys]` override that uses
+  `ctrl+p` in a view is now refused.
 
 ## [0.1.0] - 2026-11-25
 

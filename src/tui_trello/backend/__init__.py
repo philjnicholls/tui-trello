@@ -6,6 +6,7 @@ A backend is anything that implements :class:`Backend`. Screens never talk to a 
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -52,6 +53,7 @@ class Backend(Protocol):
 
     async def comments(self, card_id: str) -> list[Comment]: ...
 
+    # `pos` is "top", "bottom" or a number written as text
     async def move_card(self, card: Card, list_id: str, pos: str = "top") -> Card: ...
 
     async def create_card(self, list_id: str, name: str, desc: str = "", *, pos: str = "bottom") -> Card: ...
@@ -89,6 +91,18 @@ class Backend(Protocol):
     async def remove_member(self, card: Card, member_id: str) -> Card: ...  # likewise
 
     async def set_watching(self, card: Card, watching: bool) -> Card: ...  # the logged-in member's watch
+
+    async def set_due(self, card: Card, due: datetime | None) -> Card: ...
+
+    async def set_start(self, card: Card, start: datetime | None) -> Card: ...
+
+    async def set_due_complete(self, card: Card, complete: bool) -> Card: ...
+
+    async def rename_card(self, card: Card, name: str) -> Card: ...
+
+    async def archived_cards(self, board_id: str) -> list[Card]: ...  # most recently active first
+
+    async def restore_card(self, card: Card) -> Card: ...  # the card as Trello now has it, open
 
     async def checklists(self, card_id: str) -> list[Checklist]: ...
 

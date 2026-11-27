@@ -34,6 +34,8 @@ KEYS = [
         ("{app.browser} {app.triage} {app.mywork} {app.notifications}", "browser, triage, my work, notifications"),
         ("{chord.next_view} {chord.previous_view}", "next, previous view"),
         ("{app.boards}", "pick a board"),
+        ("{app.command_line}", "command line: type a command's name (card.rename, or just rename) and enter; "
+                               "{command_line.complete} completes; some commands have no key and are only here"),
         ("{app.commands}", "command palette: jump to any board or card"),
         ("{app.search}", "search every board on Trello, archived cards too; enter opens, {popup.preview} previews"),
         ("{list.filter}", "filter the cards on screen: words  #label  @member  list:name  !overdue  !due  "
@@ -67,8 +69,14 @@ KEYS = [
         ("{card.react}", "react to a comment: pick it, then an emoji; enter on one you gave takes it off"),
         ("{card.edit_comment}", "edit one of your comments: pick it, change the text, save"),
         ("{card.delete_comment}", "delete one of your comments (asks first)"),
-        ("{card.archive}", "archive the card (asks first); {app.search} still finds it, and trello.com can "
-                           "restore it"),
+        ("{card.rename}", "rename the card"),
+        ("{card.dates}", "dates: set, change or clear the due and start dates (type today, tomorrow, fri, +3, "
+                         "3 dec, 2026-12-03, then a time such as 17:00 if you like), and mark the due date complete "
+                         "({card.due_complete} does that on its own)"),
+        ("{card.move_up} {card.move_down} {card.move_top} {card.move_bottom}",
+         "move the card up or down its list by one place, or to the top or bottom"),
+        ("{card.archive}", "archive the card (asks first); {app.search} finds it, and so does {board.archived}"),
+        ("{board.archived}", "archived cards of the open board: enter restores one", {"browser", "triage"}),
         ("{card.delete}", "delete the card for good (asks first)"),
         ("{card.copy_link} {card.copy_comment_link}", "copy the link to the card, to one of its comments"),
         ("{card.open}", "open in the web browser"),

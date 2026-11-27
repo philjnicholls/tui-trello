@@ -1,9 +1,9 @@
 """Behaviour shared by the screens.
 
 - :class:`CardActionsScreen`: verbs on "the current card" (move, comment, description, labels, checklist,
-  attachments, members, join or leave, watch, reply or react to a comment, edit or delete your comment, archive or
-  delete the card, copy a link, open in browser). A new card feature (assign, due date, ...) is added here once, as
-  a binding plus an action, and works in every view. Subclasses only say which card is current.
+  attachments, members, join or leave, watch, dates, rename, reorder, reply or react to a comment, edit or delete
+  your comment, archive or delete the card, copy a link, open in browser). A new card feature (assign, ...) is added
+  here once, as a binding plus an action, and works in every view. Subclasses only say which card is current.
 - :class:`ListScreen`: a card list with an `f` filter bar using the query language in `tui_trello.query`, and `n`
   to make a new card: subclasses say which list it goes on and put the cursor on it once made.
 - :class:`BoardScreen`: a list screen drawing the open board, redrawn whenever the store says it changed.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -28,7 +29,7 @@ from textual.containers import Horizontal
 from textual.screen import Screen
 from textual.widgets import Input
 
-from tui_trello import quote
+from tui_trello import quote, when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
 from tui_trello.models import REACTIONS, BoardSnapshot, Card, CardList, Comment
@@ -37,6 +38,7 @@ from tui_trello.store import NewCardDraft
 from tui_trello.ui import clipboard, keymap, markdown
 from tui_trello.ui.bidi import cut
 from tui_trello.ui.screens.picker import (
+    ArchivedCardsScreen,
     AttachmentPickerScreen,
     ChecklistPickerScreen,
     Choice,
@@ -74,6 +76,14 @@ class CardActionsScreen(Screen):
         Binding("M", "members", "Members", show=False, id="card.members"),
         Binding("J", "join", "Join/leave", show=False, id="card.join"),
         Binding("w", "watch", "Watch", show=False, id="card.watch"),
+        Binding("T", "rename", "Rename", show=False, id="card.rename"),
+        Binding("S", "dates", "Dates", show=False, id="card.dates"),
+        Binding(keymap.unbound("card.due_complete"), "toggle_due_complete", "Due complete", show=False,
+                id="card.due_complete", key_display=":card.due_complete"),
+        Binding("left_square_bracket", "reorder('up')", "Up the list", show=False, id="card.move_up"),
+        Binding("right_square_bracket", "reorder('down')", "Down the list", show=False, id="card.move_down"),
+        Binding("left_curly_bracket", "reorder('top')", "Top of the list", show=False, id="card.move_top"),
+        Binding("right_curly_bracket", "reorder('bottom')", "Bottom of the list", show=False, id="card.move_bottom"),
         Binding("a", "attachments", "Attachments", show=False, id="card.attachments"),
         Binding("C", "reply", "Reply", show=False, id="card.reply"),
         Binding("R", "react", "React", show=False, id="card.react"),
@@ -91,6 +101,10 @@ class CardActionsScreen(Screen):
 
     def current_card(self) -> Card | None:
         raise NotImplementedError
+
+    def visible(self, cards: list[Card]) -> list[Card]:
+        """The `cards` this view shows: all of them, unless it has a filter."""
+        return cards
 
     def open_card(self) -> None:
         from tui_trello.ui.screens.card import CardScreen
@@ -203,6 +217,128 @@ class CardActionsScreen(Screen):
         name = with_emoji(card.name)
         self.notify(f"Watching “{name}”" if updated.subscribed else f"Stopped watching “{name}”", markup=False)
 
+    @work
+    async def action_rename(self) -> None:
+        card = self.current_card()
+        if not card:
+            return
+        name = await self.app.push_screen_wait(TextPromptScreen(f"Rename “{with_emoji(card.name)}”", text=card.name))
+        if name is None:
+            return
+        name = " ".join(name.split())  # a card's name is one line
+        store = self.app.store
+        current = store.find_card(card.id) or card
+        if not name or name == current.name:
+            return
+        try:
+            await store.rename_card(current, name)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Renamed to “{with_emoji(name)}”", markup=False)
+
+    @work
+    async def action_dates(self) -> None:
+        card = self.current_card()
+        if not card:
+            return
+        choices = [Choice(f"Due: {when.format_when(card.due) if card.due else 'none'}", "due")]
+        if card.due or card.due_complete:
+            choices.append(Choice("Mark not complete" if card.due_complete else "Mark complete", "complete"))
+        if card.due:
+            choices.append(Choice("Clear the due date", "clear_due"))
+        choices.append(Choice(f"Start: {when.format_when(card.start, False) if card.start else 'none'}", "start"))
+        if card.start:
+            choices.append(Choice("Clear the start date", "clear_start"))
+        choice = await self.app.push_screen_wait(PickerScreen(f"Dates of “{with_emoji(card.name)}”", choices))
+        if choice is None:
+            return
+        current = self.app.store.find_card(card.id) or card
+        if choice == "complete":
+            await self.toggle_complete(current)
+        elif choice in ("due", "start"):
+            await self.ask_date(current, choice)
+        else:
+            await self.save_date(current, choice.removeprefix("clear_"), None)
+
+    async def ask_date(self, card: Card, which: str) -> None:
+        """Ask for the card's due or start date, and set it."""
+        value = card.due if which == "due" else card.start
+        text = await self.app.push_screen_wait(TextPromptScreen(
+            f"{'Due' if which == 'due' else 'Start'} date of “{with_emoji(card.name)}”",
+            text=when.editable(value) if value else "",
+            hint="today, tomorrow, fri, +3, +2w, 3 dec, 2026-12-03; add 17:00 or 5pm for a time"))
+        if text is None:
+            return
+        try:
+            moment = when.parse_when(text, datetime.now().astimezone())
+        except ValueError:
+            self.notify(f"Couldn't read “{text}” as a date: try fri, 3 dec or 2026-12-03", severity="warning",
+                        markup=False)
+            return
+        await self.save_date(self.app.store.find_card(card.id) or card, which, moment)
+
+    async def save_date(self, card: Card, which: str, moment: datetime | None) -> None:
+        store = self.app.store
+        try:
+            if which == "due":
+                await store.set_due(card, moment)
+            else:
+                await store.set_start(card, moment)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        label = "Due" if which == "due" else "Start"
+        if moment is None:
+            self.notify(f"{label} date cleared")
+        else:
+            self.notify(f"{label} {moment:%a %d %b %H:%M}")
+
+    async def toggle_complete(self, card: Card) -> None:
+        if card.due is None and not card.due_complete:  # nothing to complete, and a later due date mustn't show ticked
+            self.notify(f"“{with_emoji(card.name)}” has no due date to mark complete", markup=False)
+            return
+        try:
+            updated = await self.app.store.toggle_due_complete(card)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Marked “{with_emoji(card.name)}” {'complete' if updated.due_complete else 'not complete'}",
+                    markup=False)
+
+    @work(group="due_complete")
+    async def action_toggle_due_complete(self) -> None:
+        if card := self.current_card():
+            await self.toggle_complete(card)
+
+    @work(group="reorder")  # not exclusive: quick presses queue in the store
+    async def action_reorder(self, where: str) -> None:
+        card = self.current_card()
+        if not card:
+            return
+        store = self.app.store
+        name = with_emoji(card.name)
+        if where in ("up", "down") and store.list_order(card) is None:
+            board = store.work.board_named(card.board_id) if store.work else "its board"
+            self.notify(keymap.of(self.app).fill(f"Open “{with_emoji(board)}” to move a card up or down "
+                                                 "({app.boards} picks a board)"), markup=False)
+            return
+        context = store.context_for(card.id)
+        list_name = with_emoji(context.list_named(card.list_id)) if context else "its list"
+        try:
+            updated = await store.reorder_card(card, where, self.visible)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        end = "top" if where in ("up", "top") else "bottom"
+        if updated is None:
+            self.notify(f"“{name}” is already at the {end} of {list_name}", markup=False)
+        elif order := self.visible(store.list_order(updated) or []):
+            place = next(n for n, c in enumerate(order, 1) if c.id == updated.id)
+            self.notify(f"“{name}” is {place} of {len(order)} in {list_name}", markup=False)
+        else:
+            self.notify(f"“{name}” moved to the {end} of {list_name}", markup=False)
+
     def action_checklist(self) -> None:
         if card := self.current_card():
             self.app.push_screen(ChecklistPickerScreen(card.id))
@@ -237,8 +373,8 @@ class CardActionsScreen(Screen):
         if not card:
             return
         name = with_emoji(card.name)
-        message = keymap.of(self.app).fill("It leaves the board. {app.search} still finds it, and trello.com can "
-                                           "restore it.")
+        message = keymap.of(self.app).fill("It leaves the board. {board.archived} in the browser or triage lists "
+                                           "archived cards and restores them; {app.search} finds them too.")
         if not await self.app.push_screen_wait(ConfirmScreen(f"Archive “{name}”?", message, "archive")):
             return
         try:
@@ -476,6 +612,10 @@ class ListScreen(CardActionsScreen):
     def card_query(self) -> CardQuery:
         return CardQuery.parse(self.query_text)
 
+    def visible(self, cards: list[Card]) -> list[Card]:
+        snapshot, query = self.snapshot, self.card_query
+        return [card for card in cards if snapshot is None or query.matches(card, snapshot)]
+
     def redraw(self) -> None:
         raise NotImplementedError
 
@@ -589,6 +729,7 @@ class BoardScreen(ListScreen):
 
     BINDINGS = [
         Binding("B", "copy_board_link", "Copy board link", show=False, id="board.copy_link"),
+        Binding("U", "archived_cards", "Archived", show=False, id="board.archived"),
     ]
 
     def on_mount(self) -> None:
@@ -621,3 +762,7 @@ class BoardScreen(ListScreen):
     def action_copy_board_link(self) -> None:
         if self.snapshot and self.snapshot.board.url:
             self.copy(self.snapshot.board.url, "the board")
+
+    def action_archived_cards(self) -> None:
+        if self.board_lists() and (snapshot := self.snapshot):
+            self.app.push_screen(ArchivedCardsScreen(snapshot.board.id, snapshot.board.name))

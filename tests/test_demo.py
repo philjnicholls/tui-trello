@@ -71,3 +71,52 @@ async def test_my_work_follows_membership() -> None:
     assert card.id in [c.id for c in (await backend.my_work()).cards]
     await backend.remove_member(card, "m1")
     assert card.id not in [c.id for c in (await backend.my_work()).cards]
+
+
+async def test_dates_complete_and_rename() -> None:
+    backend = DemoBackend()
+    card = (await backend.board_snapshot("b-product")).cards[0]
+    due = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    await backend.set_due(card, due)
+    await backend.set_start(card, due - timedelta(days=1))
+    await backend.set_due_complete(card, True)
+    await backend.rename_card(card, "Renamed")
+    stored = (await backend.board_snapshot("b-product")).card(card.id)
+    assert (stored.due, stored.start, stored.due_complete, stored.name) == (
+        due, due - timedelta(days=1), True, "Renamed")
+    await backend.set_due(card, None)
+    await backend.set_start(card, None)
+    stored = (await backend.board_snapshot("b-product")).card(card.id)
+    assert stored.due is None and stored.start is None
+
+
+async def test_one_card_starts_before_its_due_date() -> None:
+    cards = (await DemoBackend().board_snapshot("b-product")).cards
+    assert [c.name for c in cards if c.start] == ["Offline cache for boards"]
+
+
+async def test_move_card_to_a_numeric_position() -> None:
+    backend = DemoBackend()
+    snapshot = await backend.board_snapshot("b-product")
+    cards = snapshot.cards_in(snapshot.lists[0].id)
+    first, _, third = cards
+    moved = await backend.move_card(third, third.list_id, str((first.pos + cards[1].pos) / 2))
+    assert first.pos < moved.pos < cards[1].pos
+    assert (await backend.move_card(third, third.list_id, "top")).pos < first.pos
+    assert (await backend.move_card(third, third.list_id, "bottom")).pos > cards[1].pos
+    with pytest.raises(BackendError):
+        await backend.move_card(third, third.list_id, "soon")
+
+
+async def test_archived_cards_and_restore() -> None:
+    backend = DemoBackend()
+    archived = await backend.archived_cards("b-product")
+    assert [c.name for c in archived] == ["Drag and drop cards with the mouse"]
+    assert await backend.archived_cards("b-home") == []
+    restored = await backend.restore_card(archived[0])
+    assert not restored.closed
+    snapshot = await backend.board_snapshot("b-product")
+    assert snapshot.card(restored.id).list_id == archived[0].list_id and snapshot.card(restored.id).pos == 99
+    assert await backend.archived_cards("b-product") == []
+    with pytest.raises(BackendError):
+        await backend.restore_card(archived[0])

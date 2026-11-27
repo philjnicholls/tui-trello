@@ -81,6 +81,9 @@ class MyWorkScreen(ListScreen):
     def snapshot(self) -> WorkSnapshot | None:
         return self.app.store.work
 
+    def visible(self, cards: list[Card]) -> list[Card]:
+        return [card for card in cards if card.id in self.cards_by_option]  # the rows shown, not the whole list
+
     @work(exclusive=True, group="my-work")
     async def load(self) -> None:
         self.query_one("#status", Static).update(Text("My work", style="bold"))

@@ -9,6 +9,9 @@ and filled by :meth:`KeyMap.fill`, so they show the key in use.
 An override is checked against the bindings that are live together in each place (a *context*: a view with the app's
 keys, or a popup). One that is not a key, or that another action already holds in a place where both apply, is
 skipped with a warning; the id keeps its default.
+
+A command may have no default key: its binding is declared with :func:`unbound`, a key no terminal sends, and a `[keys]`
+entry gives it a real one (Textual swaps keys by id). It is run from the command line (`:`) by its id.
 """
 
 from __future__ import annotations
@@ -36,7 +39,9 @@ WHAT = {
     "app.notifications": "Go to notifications", "app.boards": "Pick a board", "app.refresh": "Reload from Trello",
     "app.done_items": "Show or hide ticked checklist items", "app.down": "Move down (any list, table or pane)",
     "app.up": "Move up", "app.bottom": "Jump to the last row", "app.top": "Jump to the first row",
-    "app.half_down": "Half a page down", "app.half_up": "Half a page up", "app.commands": "Command palette",
+    "app.half_down": "Half a page down", "app.half_up": "Half a page up",
+    "app.commands": "Command palette: jump to a board or card",
+    "app.command_line": "Command line: run any command by name",
     "app.help": "Show or close the key help", "app.search": "Search every board on Trello",
     "app.news": "Show or close the news about tui-trello", "app.quit": "Quit",
     "chord.top": "Jump to the first row", "chord.next_view": "Go to the next view",
@@ -49,10 +54,17 @@ WHAT = {
     "card.reply": "Reply to a comment", "card.react": "React to a comment", "card.copy_link": "Copy the card's link",
     "card.copy_comment_link": "Copy the link to a comment", "card.open": "Open the card in the web browser",
     "card.follow_link": "Follow a link on the card", "card.archive": "Archive the card (asks first)",
+    "card.rename": "Rename the card",
+    "card.dates": "Set, change or clear the due and start dates",
+    "card.due_complete": "Mark the due date complete, or not",
+    "card.move_up": "Move the card up its list", "card.move_down": "Move the card down its list",
+    "card.move_top": "Move the card to the top of its list",
+    "card.move_bottom": "Move the card to the bottom of its list",
     "card.delete": "Delete the card for good (asks first)", "card.edit_comment": "Edit one of your comments",
     "card.delete_comment": "Delete one of your comments (asks first)",
     "list.filter": "Filter the cards on screen", "list.clear_filter": "Clear the filter",
     "list.new_card": "Make a new card", "list.open": "Open the card", "board.copy_link": "Copy the board's link",
+    "board.archived": "Archived cards: browse and restore",
     "browser.in": "Into the cards; open a card", "browser.out": "Back to the lists", "triage.sort": "Cycle the sort",
     "mywork.preview": "Show or hide the preview", "card_screen.back": "Close the card",
     "notifications.mark_read": "Mark the notification read",
@@ -62,6 +74,7 @@ WHAT = {
     "preview.close": "Close the link preview",
     "preview.follow": "Follow the link", "popup.open_in_browser": "Open the link in the web browser",
     "popup.copy_link": "Copy the link", "popup.preview": "Preview the highlighted link or result",
+    "command_line.complete": "Complete the command name",
     "picker.close": "Close the popup", "picker.down": "Next row", "picker.up": "Previous row",
     "attachments.save": "Say how to save the file (open it in the browser)",
     "editor.cancel": "Close the editor (a draft is kept)",
@@ -88,6 +101,7 @@ GROUPS = {
     "preview": "the link preview popup",
     "popup": "popups that share a verb: links, search, preview",
     "picker": "every list popup",
+    "command_line": "the command line",
     "attachments": "the attachments popup",
     "editor": "the comment and description editor",
     "confirm": "the confirmation popup",
@@ -99,6 +113,17 @@ NAMED_KEYS = frozenset(key.value for key in Keys if "+" not in key.value and not
                        and key.value not in ("space", "return"))
 PLACEHOLDER = re.compile(r"\{([a-z_]+\.[a-z_]+)(:all)?\}")
 ID_FORM = re.compile(r"[a-z_]+\.[a-z_]+\Z")
+UNBOUND = "unbound:"
+
+
+def unbound(key_id: str) -> str:
+    """The key a binding is declared with to have no default key: one Textual accepts and no terminal sends. One per
+    id, so that giving one a key in `[keys]` never touches another's."""
+    return f"{UNBOUND}{key_id}"
+
+
+def is_unbound(key: str) -> bool:
+    return key.startswith(UNBOUND)
 
 
 def normalise_key(key: str) -> str:
@@ -267,6 +292,7 @@ def contexts() -> list[Context]:
     from tui_trello.ui.app import TrelloApp
     from tui_trello.ui.screens.browser import BrowserScreen
     from tui_trello.ui.screens.card import CardScreen
+    from tui_trello.ui.screens.command_line import CommandLineScreen  # noqa: F401  (found among the pickers)
     from tui_trello.ui.screens.keys import KeysScreen
     from tui_trello.ui.screens.mywork import MyWorkScreen
     from tui_trello.ui.screens.news import NewsScreen
@@ -301,7 +327,8 @@ def contexts() -> list[Context]:
 
 
 POPUP_NAMES = {"PickerScreen": "the list popups", "LinkPickerScreen": "the links popup",
-               "AttachmentPickerScreen": "the attachments popup", "SearchScreen": "the search popup"}
+               "AttachmentPickerScreen": "the attachments popup", "SearchScreen": "the search popup",
+               "CommandLineScreen": "the command line"}
 
 
 def catalogue(places: list[Context]) -> dict[str, Entry]:
@@ -312,8 +339,9 @@ def catalogue(places: list[Context]) -> dict[str, Entry]:
         keys: dict[str, list[str]] = {}
         for binding in place.bindings:
             if binding.id:
-                if (key := normalise_key(binding.key)) not in keys.setdefault(binding.id, []):
-                    keys[binding.id].append(key)
+                bound = keys.setdefault(binding.id, [])
+                if not is_unbound(binding.key) and (key := normalise_key(binding.key)) not in bound:
+                    bound.append(key)
                 found.setdefault(binding.id, Entry(binding.id, keys[binding.id],
                                                    WHAT.get(binding.id) or binding.description))
         for binding_id in keys:
@@ -379,7 +407,8 @@ class KeyMap:
         return found
 
     def keeps(self, key_id: str) -> str:
-        return f"{key_id} keeps {' and '.join(display(k) for k in self.entries[key_id].keys)}"
+        keys = self.entries[key_id].keys
+        return f"{key_id} keeps {' and '.join(display(k) for k in keys) if keys else 'no key'}"
 
     def typed_in_popup(self, key_id: str, keys: list[str]) -> str:
         """The printable keys, if the id works in a popup with a text box, which would type them."""
@@ -479,11 +508,19 @@ class KeyMap:
         """`text` with each `{id}` as the id's key, and `{id:all}` as all its keys, as the user is to read them. An
         id that doesn't exist raises KeyError: a mistake in the program."""
         def key(match: re.Match[str]) -> str:
+            if not self.effective[match[1]]:  # no key: it is run from the command line
+                return self.command(match[1])
             keys = self.effective[match[1]] if match[1] in CHORD_DEFAULTS else [
                 display(k) for k in self.effective[match[1]]]
             return " / ".join(keys) if match[2] else keys[0]
 
         return PLACEHOLDER.sub(key, text)
+
+    def command(self, key_id: str) -> str:
+        """How to run the command from the command line: `:id`, or the line's own key and the id if it was rebound."""
+        keys = self.effective["app.command_line"]
+        key = display(keys[0]) if keys else ":"
+        return f":{key_id}" if key == ":" else f"{key} {key_id}"
 
     @staticmethod
     def written(key_id: str, keys: list[str]) -> str:
@@ -501,7 +538,12 @@ class KeyMap:
                 group = entry.group
                 lines += ["", f"# {group}: {GROUPS.get(group, '')}"]
             value = self.written(key_id, self.effective[key_id])
-            note = f" (default: {self.written(key_id, entry.keys)})" if self.effective[key_id] != entry.keys else ""
+            if not value:  # no default key and no override: a line to uncomment
+                lines.append(f'# {key_id} = ""'.ljust(38) + f"  # {entry.description} (no default key; "
+                             f"uncomment and put a key in the quotes, or run {self.command(key_id)})")
+                continue
+            note = (f" (default: {self.written(key_id, entry.keys) or 'none'})"
+                    if self.effective[key_id] != entry.keys else "")
             lines.append(f'{key_id} = "{value}"'.ljust(38) + f"  # {entry.description}{note}")
         return "[keys]" + "\n".join(lines) + "\n"
 
@@ -518,6 +560,7 @@ def markdown_table(keymap: KeyMap | None = None) -> str:
     rows = [("id", "default", "what it does")]
     for key_id, entry in entries.items():
         keys = " ".join(entry.keys[0]) if key_id in CHORD_DEFAULTS else ", ".join(display(k) for k in entry.keys)
+        keys = keys or "none"
         rows.append((f"`{key_id}`", f"`{keys}`", entry.description))
     widths = [max(len(row[n]) for row in rows) for n in range(3)]
 
@@ -526,3 +569,27 @@ def markdown_table(keymap: KeyMap | None = None) -> str:
 
     return "\n".join([line(rows[0]), "| " + " | ".join("-" * width for width in widths) + " |",
                       *(line(row) for row in rows[1:])])
+
+
+def short_name(key_id: str) -> str:
+    """The part of an id after the dot: `rename` for `card.rename`."""
+    return key_id.partition(".")[2]
+
+
+def commands_for(screen_cls: type) -> list[tuple[str, Binding | str]]:
+    """The commands the command line offers over a screen of this class, in catalogue order: the ids bound on the app
+    and on the screen class, and the chords, but not the command line itself. Each comes with what to run: the
+    `Binding` (whose action is run, on the screen or the app) or, for a chord, its action as text."""
+    from tui_trello.ui.app import TrelloApp
+
+    on_screen = {b.id: b for b in class_bindings(screen_cls) if b.id}
+    on_app = {b.id: b for b in class_bindings(TrelloApp) if b.id}
+    found: list[tuple[str, Binding | str]] = []
+    for key_id in KeyMap.default().entries:
+        if key_id == "app.command_line":
+            continue
+        if key_id in CHORD_DEFAULTS:
+            found.append((key_id, CHORD_DEFAULTS[key_id][1]))
+        elif key_id in on_screen or key_id in on_app:
+            found.append((key_id, on_screen.get(key_id) or on_app[key_id]))
+    return found

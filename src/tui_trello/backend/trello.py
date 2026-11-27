@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import mimetypes
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from tui_trello import when
 from tui_trello.backend import BackendError
 from tui_trello.models import (
     Attachment,
@@ -34,8 +36,8 @@ CHECK_ITEM_FIELDS = "name,state,pos"
 
 ATTACHMENT_FIELDS = "name,url,isUpload,bytes,mimeType,date,fileName"
 
-CARD_FIELDS = ("name,desc,idList,idBoard,labels,idMembers,due,dueComplete,pos,url,dateLastActivity,badges,closed,"
-               "subscribed")
+CARD_FIELDS = ("name,desc,idList,idBoard,labels,idMembers,due,start,dueComplete,pos,url,dateLastActivity,badges,"
+               "closed,subscribed")
 
 SEARCH_LIMIT = 50  # cards asked of each of a search's two requests
 
@@ -236,6 +238,33 @@ class TrelloBackend:
     async def set_watching(self, card: Card, watching: bool) -> Card:
         data = await self._request("PUT", f"/cards/{card.id}", subscribed="true" if watching else "false",
                                    fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def set_due(self, card: Card, due: datetime | None) -> Card:
+        # In the body, so that None goes as a JSON null, which clears the date.
+        data = await self._request("PUT", f"/cards/{card.id}", body={"due": when.to_api(due)}, fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def set_start(self, card: Card, start: datetime | None) -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", body={"start": when.to_api(start)}, fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def set_due_complete(self, card: Card, complete: bool) -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", dueComplete="true" if complete else "false",
+                                   fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def rename_card(self, card: Card, name: str) -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", body={"name": name}, fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def archived_cards(self, board_id: str) -> list[Card]:
+        data = await self._request("GET", f"/boards/{board_id}/cards/closed", fields=CARD_FIELDS)
+        cards = [Card.from_api(c) for c in data]
+        return sorted(cards, key=lambda c: c.last_activity or datetime.min.replace(tzinfo=UTC), reverse=True)
+
+    async def restore_card(self, card: Card) -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", closed="false", fields=CARD_FIELDS)
         return Card.from_api(data)
 
     async def create_label(self, board_id: str, name: str, color: str | None) -> Label:

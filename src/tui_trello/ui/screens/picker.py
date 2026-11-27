@@ -31,6 +31,7 @@ from tui_trello.models import Attachment, Card, Checklist, Member
 from tui_trello.ui import clipboard, keymap, markdown
 from tui_trello.ui.bidi import BidiText, has_rtl
 from tui_trello.ui.commands import match_score
+from tui_trello.ui.render import ago
 
 T = TypeVar("T")
 
@@ -211,6 +212,7 @@ class ConfirmScreen(ModalScreen[bool]):
     ConfirmScreen > Vertical {
         width: 60; max-width: 90%; height: auto; border: round $accent; background: $surface; padding: 0 1;
     }
+    ConfirmScreen Label { width: 100%; }
     ConfirmScreen .title { text-style: bold; color: $accent; }
     ConfirmScreen .hint { color: $text-muted; margin-top: 1; }
     """
@@ -558,6 +560,62 @@ class MemberPickerScreen(PickerScreen):
         self.refilter()
         if highlighted is not None:
             self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
+
+
+class ArchivedCardsScreen(PickerScreen):
+    """A board's archived cards, most recently active first: Enter restores the highlighted one, and the picker stays
+    open so several can be restored. With none, it says so and closes."""
+
+    HINT = "enter: restore · {picker.close}: done"
+
+    def __init__(self, board_id: str, board_name: str) -> None:
+        self.board_id = board_id
+        self.board_name = board_name
+        super().__init__("Archived cards", self.archived_choices)
+
+    def list_name(self, card: Card) -> str:
+        snapshot = self.app.store.snapshot
+        if snapshot and snapshot.board.id == self.board_id and any(lst.id == card.list_id for lst in snapshot.lists):
+            return snapshot.list_named(card.list_id)
+        return ""
+
+    async def archived_choices(self) -> list[Choice]:
+        from tui_trello.ui.bidi import visual
+
+        cards = await self.app.store.archived_cards(self.board_id)
+        if not cards:
+            self.notify(f"No archived cards on “{self.board_name}”", markup=False)
+            self.dismiss(None)
+            return []
+        self.query_one(".title", Label).update(Text.assemble("Archived cards on “", visual(with_emoji(self.board_name)),
+                                                             "”"))
+        return [Choice(with_emoji(card.name), card,
+                       " · ".join(part for part in (with_emoji(self.list_name(card)) or "list archived",
+                                                    ago(card.last_activity)) if part))
+                for card in cards]
+
+    def choose(self, choice: Choice) -> None:
+        self.restore(choice.value)
+
+    @work(group="restore")  # not exclusive: a second Enter restores a second card
+    async def restore(self, card: Card) -> None:
+        store = self.app.store
+        try:
+            restored = await store.restore_card(card)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        name = with_emoji(card.name)
+        if list_name := self.list_name(restored):
+            self.notify(f"Restored “{name}” to {with_emoji(list_name)}", markup=False)
+        else:
+            self.notify(f"Restored “{name}”; its list is archived, so the board doesn't show it", markup=False)
+        options = self.query_one(OptionList)
+        highlighted = options.highlighted
+        self.choices = [c for c in self.choices if c.value.id != card.id]
+        self.refilter()
+        if highlighted is not None and self.shown:
+            options.highlighted = min(highlighted, len(self.shown) - 1)
 
 
 class ChecklistPickerScreen(PickerScreen):

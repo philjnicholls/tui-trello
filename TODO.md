@@ -3,15 +3,6 @@
 Ordered by how much each item helps users: earlier sprints fill gaps people hit every day; later ones are polish,
 rarer workflows and internal tidying.
 
-## Sprint 1: everyday card editing
-
-The core Trello verbs that are missing outright.
-
-* feat set, change and clear a card's due and start dates, and mark the due date complete
-* feat rename a card
-* feat reorder cards within a list
-* feat browse archived cards and restore them
-
 ## Sprint 2: lists, boards and moving work around
 
 Structural editing, so a board can be run without opening Trello in a browser.

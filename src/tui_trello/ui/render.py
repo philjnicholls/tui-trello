@@ -63,6 +63,8 @@ def badges(card: Card, now: datetime | None = None, *, due: bool = True, unread:
     if card.attachment_count:
         parts.append(f"📎{card.attachment_count} ", style="dim")
     if due:
+        if card.start:
+            parts.append(f"▷ {card.start.astimezone():%d %b} ", style="dim")
         parts.append_text(due_text(card, now))
     return parts
 

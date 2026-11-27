@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import re
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -15,21 +16,24 @@ from rich.text import Text
 from textual._xterm_parser import XTermParser
 from textual.widgets import DataTable, Label, OptionList, TextArea
 
+from tui_trello.agenda import agenda
 from tui_trello.backend import BackendError
 from tui_trello.backend.demo import DemoBackend
 from tui_trello.config import Settings
 from tui_trello.drafts import drafts_path
-from tui_trello.models import LABEL_COLOURS, CheckItem, Checklist
+from tui_trello.models import LABEL_COLOURS, Card, CheckItem, Checklist
 from tui_trello.remote import RemoteFiles
 from tui_trello.ui import clipboard, keys_compat, render
 from tui_trello.ui.app import TrelloApp
 from tui_trello.ui.screens.browser import BrowserScreen
 from tui_trello.ui.screens.card import CardScreen
+from tui_trello.ui.screens.command_line import CommandLineScreen
 from tui_trello.ui.screens.keys import KeysScreen
 from tui_trello.ui.screens.mywork import MyWorkScreen
 from tui_trello.ui.screens.news import NewsScreen
 from tui_trello.ui.screens.notifications import NotificationsScreen
 from tui_trello.ui.screens.picker import (
+    ArchivedCardsScreen,
     AttachmentPickerScreen,
     ChecklistPickerScreen,
     Choice,
@@ -166,7 +170,7 @@ async def test_vim_keys(app) -> None:
         assert app.current_mode == "triage"
         await pilot.press("g", "T", "g", "T")
         assert app.current_mode == "notifications"
-        await pilot.press("colon")
+        await pilot.press("ctrl+p")
         assert app.screen.__class__.__name__ == "CommandPalette"
 
 
@@ -1452,6 +1456,37 @@ async def test_failed_reload_forgets_the_cards_made_meanwhile() -> None:
         assert not app.store._made  # no fetch under way can have missed it
 
 
+async def test_restored_card_outlives_an_older_reload() -> None:
+    backend = HeldReloads()
+    app = TrelloApp(backend, Settings(default_board="b-product"))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        archived = (await app.store.archived_cards("b-product"))[0]
+        backend.hold = True
+        reload = asyncio.create_task(app.store.open_board("b-product"))  # fetched before the card is restored
+        await pilot.pause()
+        restored = await app.store.restore_card(archived)
+        backend.release.set()
+        await reload
+        assert [c.id for c in app.store.snapshot.cards].count(restored.id) == 1
+
+
+async def test_restored_card_is_not_removed_by_the_reload_that_saw_it_archived() -> None:
+    backend = HeldReloads()
+    app = TrelloApp(backend, Settings(default_board="b-product"))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        card = app.store.snapshot.cards[0]
+        backend.hold = True
+        reload = asyncio.create_task(app.store.open_board("b-product"))
+        await pilot.pause()
+        archived = await app.store.archive_card(card)
+        restored = await app.store.restore_card(archived)  # archived and restored while the fetch is out
+        backend.release.set()
+        await reload
+        assert app.store.snapshot.card(restored.id) is not None
+
+
 async def test_done_check_items_hidden_until_shown(app, backend) -> None:
     async with app.run_test(size=(120, 60)) as pilot:
         await pilot.pause()
@@ -2554,7 +2589,8 @@ async def test_command_palette_disabled_in_preview(app, backend) -> None:
         app.action_open_link(moving.url)
         await settle(pilot, 8)
         await pilot.press("ctrl+p")
-        await app.run_action("command_palette")  # `:`, were the popup not modal to keys
+        await app.run_action("command_palette")  # `ctrl+p`, were the popup not modal to keys
+        await app.run_action("command_line")  # `:`
         await settle(pilot)
         assert [type(s).__name__ for s in app.screen_stack] == ["BrowserScreen", "LinkPreviewScreen"]
         # Still blocked under the key reference opened over the preview.
@@ -2563,6 +2599,7 @@ async def test_command_palette_disabled_in_preview(app, backend) -> None:
         assert [type(s).__name__ for s in app.screen_stack][-2:] == ["LinkPreviewScreen", "KeysScreen"]
         await pilot.press("ctrl+p")
         await app.run_action("command_palette")
+        await app.run_action("command_line")
         await app.run_action("refresh")
         await app.run_action("switch_mode('triage')")
         await settle(pilot)
@@ -3267,7 +3304,9 @@ async def test_tips_and_hints_show_effective_keys(backend) -> None:
         await show_card(app, pilot, "Keyboard shortcut cheat sheet")
         await pilot.press("A")
         await settle(pilot)
-        assert "/ still finds it" in preview_text(app)
+        assert "U in the browser or triage lists" in preview_text(app)
+        assert "archived cards and restores them; / finds them too." in preview_text(app)
+        assert "/ finds them too" in preview_text(app)
 
 
 class StaleBackend(DemoBackend):
@@ -3905,3 +3944,527 @@ async def test_picker_left_toast_only_for_you(app) -> None:
         await settle(pilot)
         assert not any("You left" in t for t in toasts(app))
         assert not isinstance(app.screen, MemberPickerScreen)
+
+
+# -- dates, rename, reorder, archived cards ------------------------------------------------------------------------
+
+
+async def choose_row(pilot, text: str) -> None:
+    """In a picker, type enough of a row to put it first, and press enter."""
+    await pilot.press(*text, "enter")
+    await settle(pilot)
+
+
+async def test_set_and_clear_the_due_date_and_mark_complete(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        await pilot.press("S")
+        await settle(pilot)
+        assert app.screen.query_one(".title").content == f"Dates of “{card.name}”"
+        assert [c.label for c in app.screen.choices] == ["Due: none", "Start: none"]
+        await choose_row(pilot, "due")
+        assert isinstance(app.screen, TextPromptScreen)
+        app.screen.query_one(TextArea).select_all()
+        await pilot.press(*"tomorrow 17:00", "enter")
+        await settle(pilot)
+        expected = (datetime.now().astimezone() + timedelta(days=1)).replace(hour=17, minute=0, second=0,
+                                                                              microsecond=0)
+        assert app.store.snapshot.card(card.id).due == expected
+        assert app.store.snapshot.card(card.id).due.tzinfo is not None
+        assert toasts(app)[-1] == f"Due {expected:%a %d %b %H:%M}"
+        await pilot.press("S")
+        await settle(pilot)
+        assert [c.label for c in app.screen.choices][1:3] == ["Mark complete", "Clear the due date"]
+        await choose_row(pilot, "mark")
+        assert app.store.snapshot.card(card.id).due_complete
+        assert toasts(app)[-1] == f"Marked “{card.name}” complete"
+        await pilot.press("S")
+        await settle(pilot)
+        assert [c.label for c in app.screen.choices][1] == "Mark not complete"
+        await choose_row(pilot, "clear the due")
+        assert app.store.snapshot.card(card.id).due is None
+
+
+async def test_complete_moves_the_card_to_done_in_my_work(app) -> None:
+    async with app.run_test(size=(140, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        card = app.screen.current_card()
+        assert card.due and not card.due_complete
+        await pilot.press("S")
+        await settle(pilot)
+        await choose_row(pilot, "mark")
+        assert app.store.work.card(card.id).due_complete
+        assert "DONE" in "\n".join(screen_lines(app)).upper()
+        group = next(name for name, cards in agenda(app.store.work.cards, datetime.now(UTC)) if
+                     card.id in [c.id for c in cards])
+        assert group == "Done"
+
+
+async def test_set_the_start_date_and_see_the_badge(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        await pilot.press("S")
+        await settle(pilot)
+        await choose_row(pilot, "start")
+        app.screen.query_one(TextArea).select_all()
+        await pilot.press(*"+1", "enter")
+        await settle(pilot)
+        stored = app.store.snapshot.card(card.id)
+        assert stored.start.date() == (datetime.now().astimezone() + timedelta(days=1)).date()
+        assert "▷" in render.badges(stored).plain
+        assert "▷" in "\n".join(screen_lines(app))
+
+
+async def test_dates_with_no_card_highlighted_opens_nothing(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("f", *"zzzzqq", "enter")  # no card matches
+        await pilot.pause()
+        assert app.screen.current_card() is None
+        await pilot.press("S")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen)
+
+
+async def test_marking_a_card_with_no_due_date_complete_sends_nothing(app, backend, monkeypatch) -> None:
+    calls = []
+
+    async def spy(card, complete):
+        calls.append(card.id)
+
+    monkeypatch.setattr(backend, "set_due_complete", spy)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        app.store._replace(replace(card, due=None, due_complete=False))
+        await pilot.press(":", *"due_complete", "enter")
+        await settle(pilot)
+        assert calls == []
+        assert toasts(app)[-1] == f"“{card.name}” has no due date to mark complete"
+
+
+def test_the_start_badge_is_in_local_time(monkeypatch) -> None:
+    monkeypatch.setenv("TZ", "Pacific/Auckland")
+    time.tzset()
+    try:
+        start = datetime(2026, 12, 3, 23, 0, tzinfo=UTC)  # Friday 4 Dec, 12:00 in Auckland
+        card = Card("c1", "Card", "l1", "b1", start=start, due=start)
+        assert render.badges(card).plain.startswith("▷ 04 Dec ")
+        assert "◷ 03 Dec" in render.badges(card).plain  # the due badge stays as it was
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+async def test_unreadable_date_text_changes_nothing(app, backend) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        await pilot.press("S")
+        await settle(pilot)
+        await choose_row(pilot, "due")
+        await pilot.press(*"xyz", "enter")
+        await settle(pilot)
+        assert app.store.snapshot.card(card.id) == card
+        assert toasts(app)[-1] == "Couldn't read “xyz” as a date: try fri, 3 dec or 2026-12-03"
+        await pilot.press("S")
+        await settle(pilot)
+        await choose_row(pilot, "due")
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app.store.snapshot.card(card.id) == card and isinstance(app.screen, BrowserScreen)
+
+
+async def test_rename_a_card(app, backend, monkeypatch) -> None:
+    calls = []
+    original = backend.rename_card
+
+    async def spy(card, name):
+        calls.append(name)
+        return await original(card, name)
+
+    monkeypatch.setattr(backend, "rename_card", spy)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l", "enter")
+        await pilot.pause()
+        card_id = app.screen.card_id
+        old = app.store.snapshot.card(card_id).name
+        await pilot.press("T")
+        await settle(pilot)
+        assert app.screen.query_one(".title").content == f"Rename “{old}”"
+        await pilot.press("enter")  # unchanged
+        await settle(pilot)
+        assert calls == [] and isinstance(app.screen, CardScreen)
+        await pilot.press("T")
+        await settle(pilot)
+        app.screen.query_one(TextArea).select_all()
+        await pilot.press(*"A better name", "enter")
+        await settle(pilot)
+        assert calls == ["A better name"]
+        assert app.store.snapshot.card(card_id).name == "A better name"
+        assert toasts(app)[-1] == "Renamed to “A better name”"
+        assert "A better name" in "\n".join(screen_lines(app))
+
+
+async def test_rename_joins_line_breaks(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        await pilot.press("T")
+        await settle(pilot)
+        app.screen.query_one(TextArea).select_all()
+        await pilot.press(*"One", "ctrl+j", *"two", "enter")
+        await settle(pilot)
+        assert app.store.snapshot.card(card.id).name == "One two"
+
+
+def names_in(app, list_name: str) -> list[str]:
+    return [c.name for c in app.store.snapshot.cards_in(list_id(app, list_name))]
+
+
+async def test_reorder_in_the_browser(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        before = names_in(app, "Inbox")
+        moved = app.screen.current_card()
+        await pilot.press("right_square_bracket")
+        await settle(pilot)
+        assert names_in(app, "Inbox") == [before[1], before[0], before[2]]
+        assert app.screen.current_card().id == moved.id
+        assert toasts(app)[-1] == f"“{moved.name}” is 2 of 3 in Inbox"
+        await pilot.press("right_curly_bracket")
+        await settle(pilot)
+        assert names_in(app, "Inbox")[-1] == moved.name and app.screen.current_card().id == moved.id
+        await pilot.press("left_square_bracket")
+        await settle(pilot)
+        assert names_in(app, "Inbox")[1] == moved.name
+        await pilot.press("left_curly_bracket")
+        await settle(pilot)
+        assert names_in(app, "Inbox")[0] == moved.name
+        await pilot.press("left_square_bracket")
+        await settle(pilot)
+        assert toasts(app)[-1] == f"“{moved.name}” is already at the top of Inbox"
+        assert names_in(app, "Inbox")[0] == moved.name
+
+
+async def test_reorder_respects_the_filter(app, backend, monkeypatch) -> None:
+    calls = []
+    original = backend.move_card
+
+    async def spy(card, list_id_, pos="top"):
+        calls.append(pos)
+        return await original(card, list_id_, pos)
+
+    monkeypatch.setattr(backend, "move_card", spy)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("f", *"ra", "enter")  # keeps the first and last of Inbox, hides the one between
+        await pilot.pause()
+        before = names_in(app, "Inbox")
+        assert [c.name for c in app.screen.cards] == [before[0], before[2]]
+        moved = app.screen.current_card()
+        await pilot.press("right_square_bracket")  # past the card it can see, not the hidden one
+        await settle(pilot)
+        assert names_in(app, "Inbox") == [before[1], before[2], before[0]]
+        assert calls[-1] == "bottom"
+        assert toasts(app)[-1] == f"“{moved.name}” is 2 of 2 in Inbox"
+        await pilot.press("right_square_bracket")
+        await settle(pilot)
+        assert toasts(app)[-1] == f"“{moved.name}” is already at the bottom of Inbox"
+        await pilot.press("left_square_bracket")  # between the hidden card and the visible one, never "top"
+        await settle(pilot)
+        assert names_in(app, "Inbox") == [before[1], moved.name, before[2]]
+        assert calls[-1] not in ("top", "bottom")
+        await pilot.press("left_curly_bracket")  # the true top of the list
+        await settle(pilot)
+        assert names_in(app, "Inbox") == [moved.name, before[1], before[2]] and calls[-1] == "top"
+
+
+async def test_top_of_the_list_is_the_whole_list_with_a_filter(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("f", *"ra", "enter")
+        await pilot.pause()
+        before = names_in(app, "Inbox")
+        await pilot.press("j")  # the last visible card; the hidden one is above it
+        moved = app.screen.current_card()
+        assert moved.name == before[2]
+        await pilot.press("left_curly_bracket")
+        await settle(pilot)
+        assert names_in(app, "Inbox")[0] == moved.name
+
+
+async def test_reorder_in_my_work_counts_only_the_rows_shown(app) -> None:
+    async with app.run_test(size=(140, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        screen = app.screen
+        card = next(c for c in screen.cards_by_option.values() if c.board_id == app.store.snapshot.board.id)
+        siblings = app.store.snapshot.cards_in(card.list_id)
+        screen.query_text = "zzz"  # a text filter over the whole list matches none; My work still shows its rows
+        assert [c.id for c in screen.visible(siblings)] == [c.id for c in siblings if c.id in screen.cards_by_option]
+        assert card.id in {c.id for c in screen.visible(siblings)}
+        screen.cards_by_option.pop(card.id)
+        assert card.id not in {c.id for c in screen.visible(siblings)}
+
+
+async def test_reorder_at_the_end_sends_nothing(app, backend, monkeypatch) -> None:
+    calls = []
+    original = backend.move_card
+
+    async def spy(card, list_id_, pos="top"):
+        calls.append(pos)
+        return await original(card, list_id_, pos)
+
+    monkeypatch.setattr(backend, "move_card", spy)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l", "G")
+        card = app.screen.current_card()
+        for key in ("right_square_bracket", "right_curly_bracket"):
+            await pilot.press(key)
+            await settle(pilot)
+        assert calls == []
+        assert toasts(app)[-1] == f"“{card.name}” is already at the bottom of Inbox"
+
+
+async def test_quick_presses_move_a_card_three_places(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("j", "l")  # Next up has three cards, so use the Inbox plus two new ones
+        await pilot.press("h", "k")
+        for name in ("One", "Two"):
+            await app.store.create_card(next(lst for lst in app.store.snapshot.lists if lst.name == "Inbox"), name)
+        await settle(pilot)
+        await pilot.press("l")
+        moved = app.screen.current_card()
+        await pilot.press("right_square_bracket", "right_square_bracket", "right_square_bracket")
+        await settle(pilot, 10)
+        assert names_in(app, "Inbox").index(moved.name) == 3
+        assert app.screen.current_card().id == moved.id
+
+
+async def test_reorder_in_my_work(app, backend) -> None:
+    async with app.run_test(size=(140, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("3")
+        await pilot.pause()
+        while app.screen.current_card().board_id == app.store.snapshot.board.id:
+            await pilot.press("j")
+        card = app.screen.current_card()
+        await pilot.press("right_square_bracket")
+        await settle(pilot)
+        assert toasts(app)[-1] == f"Open “{app.store.work.board_named(card.board_id)}” to move a card up or down " \
+                                  "(b picks a board)"
+        before = app.store.work.card(card.id).pos
+        await pilot.press("left_curly_bracket")
+        await settle(pilot)
+        assert app.store.work.card(card.id).pos < before
+
+
+async def test_archived_cards_are_restored_from_a_popup(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("U")
+        await settle(pilot)
+        assert isinstance(app.screen, ArchivedCardsScreen)
+        assert app.screen.query_one(".title").content.plain == "Archived cards on “Product roadmap”"
+        assert [c.label for c in app.screen.shown] == ["Drag and drop cards with the mouse"]
+        # 30 days before the demo's base time, which can read as 29d depending on the time of day
+        assert re.match(r"Done · (29|30)d", app.screen.shown[0].hint)
+        await pilot.press("enter")
+        await settle(pilot)
+        restored = next(c for c in app.store.snapshot.cards if c.name == "Drag and drop cards with the mouse")
+        assert app.store.snapshot.list_named(restored.list_id) == "Done" and not restored.closed
+        assert toasts(app)[-1] == "Restored “Drag and drop cards with the mouse” to Done"
+        assert app.screen.shown == []
+        await pilot.press("escape")
+        await settle(pilot)
+        await pilot.press("U")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen)
+        assert toasts(app)[-1] == "No archived cards on “Product roadmap”"
+
+
+async def test_restoring_a_card_of_an_archived_list(app, backend) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        archived = backend._archived["b-product"][0]
+        backend._archived["b-product"][0] = replace(archived, list_id="gone")
+        await pilot.press("U")
+        await settle(pilot)
+        assert app.screen.shown[0].hint.startswith("list archived")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert toasts(app)[-1] == ("Restored “Drag and drop cards with the mouse”; its list is archived, so the "
+                                   "board doesn't show it")
+        assert app.store.snapshot.card(archived.id) is None
+
+
+async def test_archived_cards_in_triage(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.press("2")
+        await settle(pilot)
+        await pilot.press("U")
+        await settle(pilot)
+        assert isinstance(app.screen, ArchivedCardsScreen)
+
+
+async def test_a_remapped_key_renames(app, backend) -> None:
+    mapped = TrelloApp(backend, Settings(default_board="b-product", keys={"card.rename": "ctrl+t"}))
+    async with mapped.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l", "ctrl+t")
+        await settle(pilot)
+        assert mapped.screen.query_one(".title").content.startswith("Rename “")
+        assert mapped.keymap.warnings == []
+
+
+# -- the command line ----------------------------------------------------------------------------------------------
+
+
+async def test_the_command_line_opens_in_every_view(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        for view in ("1", "2", "3", "4"):
+            await pilot.press(view)
+            await settle(pilot)
+            await pilot.press("colon")
+            await settle(pilot)
+            assert isinstance(app.screen, CommandLineScreen), view
+            await pilot.press("escape")
+            await settle(pilot)
+        await pilot.press("1", "l", "enter")
+        await settle(pilot)
+        assert isinstance(app.screen, CardScreen)
+        await pilot.press("colon")
+        await settle(pilot)
+        assert isinstance(app.screen, CommandLineScreen)
+
+
+async def test_the_command_line_sits_on_the_bottom_row(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("colon")
+        await settle(pilot)
+        box = app.screen.query_one("Input")
+        assert box.region.y == 29 and app.screen.query_one("OptionList").region.width == 120
+        lines = screen_lines(app)
+        assert lines[-1] == ":command (tab completes)" and any(line.startswith(" app.up  Move up") for line in lines)
+
+
+async def test_run_rename_from_the_command_line(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l", "colon", *"rename", "enter")
+        await settle(pilot)
+        assert isinstance(app.screen, TextPromptScreen) and app.screen.title_text.startswith("Rename “")
+
+
+async def test_run_due_complete_from_the_command_line(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        assert card.due is None
+        app.store._replace(replace(card, due=datetime.now(UTC) + timedelta(days=3)))
+        await pilot.press("colon", *"due_complete", "enter")
+        await settle(pilot)
+        assert app.store.snapshot.card(card.id).due_complete
+        await pilot.press("colon", *"card.due_complete", "enter")
+        await settle(pilot)
+        assert not app.store.snapshot.card(card.id).due_complete
+        assert toasts(app) == [f"Marked “{card.name}” complete", f"Marked “{card.name}” not complete"]
+
+
+async def test_tab_completes_the_command_name(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("colon", *"ren", "tab")
+        await settle(pilot)
+        assert app.screen.query_one("Input").value == "card.rename"
+
+
+async def test_text_that_matches_no_command(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("colon", *"zzzq", "enter")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen)
+        assert toasts(app) == ["No command “zzzq” here (? lists the keys; tui-trello keys lists every command)"]
+
+
+async def test_escape_closes_the_command_line_and_runs_nothing(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l", "colon", *"archive", "escape")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen) and toasts(app) == []
+
+
+async def test_a_card_command_with_no_card_says_so(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("f", *"zzzzqq", "enter")  # no card matches: nothing is highlighted
+        await settle(pilot)
+        assert app.screen.current_card() is None
+        await pilot.press("colon", *"rename", "enter")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen)
+        assert toasts(app) == ["No card is highlighted for card.rename"]
+
+
+async def test_notifications_command_line_has_no_card_commands(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.press("4")
+        await settle(pilot)
+        await pilot.press("colon")
+        await settle(pilot)
+        labels = [c.label for c in app.screen.choices]
+        assert "notifications.mark_read" in labels and "card.rename" not in labels
+        assert "app.command_line" not in labels
+
+
+async def test_the_command_line_lists_only_what_the_screen_allows(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.press("2")
+        await settle(pilot)
+        await pilot.press("colon")
+        await settle(pilot)
+        labels = [c.label for c in app.screen.choices]
+        assert "app.done_items" not in labels and "card.open" in labels and "list.open" in labels
+        await pilot.press(*"open")
+        assert {c.label for c in app.screen.shown[:2]} == {"card.open", "list.open"}
+
+
+async def test_the_palette_is_on_ctrl_p_and_in_the_command_line(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("ctrl+p")
+        await settle(pilot)
+        assert app.screen.__class__.__name__ == "CommandPalette"
+        await pilot.press("escape")
+        await settle(pilot)
+        await pilot.press("colon", *"commands", "enter")
+        await settle(pilot)
+        assert app.screen.__class__.__name__ == "CommandPalette"
+
+
+async def test_the_command_line_is_typed_into_the_filter_bar(app) -> None:
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("f", "colon")
+        await settle(pilot)
+        assert isinstance(app.screen, BrowserScreen) and app.screen.query_one("#filter").value == ":"

@@ -8,6 +8,8 @@ TIPS = (
     "`{list.filter}` filters the cards on screen: words, `#label`, `@member`, `list:name`, `!overdue`, `!due`. "
     "`{list.clear_filter}` clears it.",
     "`{app.search}` searches every board on Trello, archived cards too; `board:` and `label:` narrow it.",
+    "`{app.command_line}` opens the command line: type a command's name (`card.rename`, or just `rename`) and enter; "
+    "`{command_line.complete}` completes it.",
     "`{app.commands}` opens the command palette: jump to any board or card by typing part of its name.",
     "`{app.boards}` picks another board. Set `default_board` in config.toml to open one at start-up.",
     "`{app.browser}` `{app.triage}` `{app.mywork}` `{app.notifications}` switch between the browser, triage, my work "
@@ -20,6 +22,10 @@ TIPS = (
     "`{list.new_card}` makes a new card: on the highlighted list in the browser, or pick the list in triage and my "
     "work.",
     "`{card.move}` moves a card to another list; `{card.archive}` archives it.",
+    "`{card.dates}` sets a card's due and start dates (`fri`, `+2w`, `3 dec 17:00`); `{card.rename}` renames it; "
+    "`{card.due_complete}` marks the due date complete.",
+    "`{card.move_up}` and `{card.move_down}` move a card up or down its list, `{card.move_top}` and "
+    "`{card.move_bottom}` to the top or bottom; `{board.archived}` restores archived cards.",
     "`{card.labels}` puts labels on a card or takes them off; type a new name to create one.",
     "`{card.join}` joins a card or leaves it, `{card.members}` adds or removes anyone on the board, "
     "`{card.watch}` watches it (👀).",

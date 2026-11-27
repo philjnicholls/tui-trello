@@ -97,6 +97,7 @@ class Card:
     member_ids: tuple[str, ...] = ()
     subscribed: bool = False  # you watch it on Trello (its "subscribed"); per member, so the logged-in one's
     due: datetime | None = None
+    start: datetime | None = None
     due_complete: bool = False
     pos: float = 0
     url: str = ""
@@ -127,6 +128,7 @@ class Card:
             member_ids=tuple(data.get("idMembers") or ()),
             subscribed=bool(data.get("subscribed", False)),
             due=_parse_date(data.get("due")),
+            start=_parse_date(data.get("start")),
             due_complete=data.get("dueComplete", False),
             pos=data.get("pos", 0),
             url=data.get("url", ""),

@@ -1,4 +1,6 @@
+import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -15,6 +17,12 @@ PAYLOADS = {
     "/1/boards/b1/members": [{"id": "m1", "fullName": "Ada Lovelace", "username": "ada"}],
     "/1/boards/b1/labels": [{"id": "lb1", "name": "bug", "color": "red"}],
     "/1/cards/c1": {"id": "c1", "name": "Card", "idList": "l2", "idBoard": "b1"},
+    "/1/cards/c6": {"id": "c6", "name": "Newer", "idList": "l1", "idBoard": "b1"},
+    "/1/boards/b1/cards/closed": [
+        {"id": "c5", "name": "Older", "idList": "l1", "idBoard": "b1", "closed": True,
+         "dateLastActivity": "2026-11-01T09:00:00.000Z"},
+        {"id": "c6", "name": "Newer", "idList": "l1", "idBoard": "b1", "closed": True,
+         "dateLastActivity": "2026-11-10T09:00:00.000Z"}],
     "/1/cards": {"id": "c3", "name": "New one", "desc": "Why", "idList": "l1", "idBoard": "b1",
                  "url": "https://trello.com/c/c3"},
     "/1/cards/c1/checklists": [{"id": "cl1", "name": "Tasks", "pos": 1, "checkItems": [
@@ -451,3 +459,61 @@ async def test_member_change_survives_a_failed_read_back(verb: str) -> None:
     card = replace(snapshot.cards[0], member_ids=("m1",))
     updated = await getattr(backend, verb)(card, "m2" if verb == "add_member" else "m1")
     assert updated.member_ids == (("m1", "m2") if verb == "add_member" else ())
+
+
+def test_card_fields_include_the_start_date() -> None:
+    assert "start" in CARD_FIELDS.split(",")
+
+
+@pytest.mark.parametrize("verb, field", [("set_due", "due"), ("set_start", "start")])
+async def test_set_a_date_sends_utc_in_the_body_and_none_as_null(verb: str, field: str) -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    card = (await backend.board_snapshot("b1")).cards[0]
+    await getattr(backend, verb)(card, datetime(2026, 12, 3, 12, tzinfo=timezone(timedelta(hours=8))))
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/cards/c1")
+    assert json.loads(requests[-1].content) == {field: "2026-12-03T04:00:00.000Z"}
+    await getattr(backend, verb)(card, None)
+    assert json.loads(requests[-1].content) == {field: None}
+
+
+async def test_set_due_complete() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    card = (await backend.board_snapshot("b1")).cards[0]
+    await backend.set_due_complete(card, True)
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/cards/c1")
+    assert requests[-1].url.params["dueComplete"] == "true"
+
+
+async def test_rename_card_sends_the_name_in_the_body() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    card = (await backend.board_snapshot("b1")).cards[0]
+    await backend.rename_card(card, "A [new] name & more")
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/cards/c1")
+    assert json.loads(requests[-1].content) == {"name": "A [new] name & more"}
+
+
+async def test_archived_cards_newest_first() -> None:
+    requests: list[httpx.Request] = []
+    cards = await make_backend(requests).archived_cards("b1")
+    assert (requests[-1].method, requests[-1].url.path) == ("GET", "/1/boards/b1/cards/closed")
+    assert [c.id for c in cards] == ["c6", "c5"]
+
+
+async def test_restore_card() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    card = (await backend.archived_cards("b1"))[0]
+    await backend.restore_card(card)
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/cards/c6")
+    assert requests[-1].url.params["closed"] == "false"
+
+
+async def test_move_card_to_a_numeric_position() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    card = (await backend.board_snapshot("b1")).cards[0]
+    await backend.move_card(card, "l1", "1.5")
+    assert requests[-1].url.params["pos"] == "1.5" and requests[-1].url.params["idList"] == "l1"

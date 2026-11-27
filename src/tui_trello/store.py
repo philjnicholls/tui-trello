@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from itertools import count
 from pathlib import Path
 
@@ -50,6 +51,34 @@ class NewCardDraft:
     id: str
     draft: Draft | None
     free: int
+
+
+def new_position(cards: list[Card], card_id: str, where: str, visible: set[str] | None = None) -> str | None:
+    """The `pos` that moves the card one place `up` or `down` its list, or to the `top` or `bottom`; `cards` is the
+    list in Trello's order. None if it is there already. Up and down move past exactly one card of `visible` (the
+    ids a filter shows; default all) and none hidden: the pos is "top" or "bottom" only when the card becomes first or
+    last of the whole list, else the midpoint of the two real cards it lands between. Top and bottom are those of
+    the whole list."""
+    index = next((n for n, card in enumerate(cards) if card.id == card_id), None)
+    if index is None:
+        return where if where in ("top", "bottom") and not cards else None
+    last = len(cards) - 1
+    if where == "top":
+        return None if index == 0 else "top"
+    if where == "bottom":
+        return None if index == last else "bottom"
+    shown = [n for n, card in enumerate(cards) if visible is None or card.id in visible]
+    if where == "up":
+        target = next((n for n in reversed(shown) if n < index), None)
+        if target is None:
+            return None
+        return "top" if target == 0 else str((cards[target - 1].pos + cards[target].pos) / 2)
+    if where == "down":
+        target = next((n for n in shown if n > index), None)
+        if target is None:
+            return None
+        return "bottom" if target == last else str((cards[target].pos + cards[target + 1].pos) / 2)
+    raise ValueError(where)
 
 
 @dataclass
@@ -580,6 +609,82 @@ class Store:
             turn.last = updated
             self._replace(updated)
         return updated
+
+    async def set_due(self, card: Card, due: datetime | None) -> Card:
+        async with self._busy("save"):
+            updated = await self.backend.set_due(card, due)
+        self._replace(updated)
+        return updated
+
+    async def set_start(self, card: Card, start: datetime | None) -> Card:
+        async with self._busy("save"):
+            updated = await self.backend.set_start(card, start)
+        self._replace(updated)
+        return updated
+
+    async def toggle_due_complete(self, card: Card) -> Card:
+        """Tick the card's due date as complete, or untick it. Changes queue, as watching does."""
+        async with self._card_turn(card.id) as turn:
+            card = self._current(card, turn)
+            async with self._busy("save"):
+                updated = await self.backend.set_due_complete(card, not card.due_complete)
+            turn.last = updated
+            self._replace(updated)
+        return updated
+
+    async def rename_card(self, card: Card, name: str) -> Card:
+        async with self._busy("save"):
+            updated = await self.backend.rename_card(card, name)
+        self._replace(updated)
+        return updated
+
+    def list_order(self, card: Card) -> list[Card] | None:
+        """The card's list in Trello's order, if the open board is the card's board; else None."""
+        if self.snapshot and self.snapshot.board.id == card.board_id:
+            return self.snapshot.cards_in(card.list_id)
+        return None
+
+    async def reorder_card(self, card: Card, where: str,
+                           visible: Callable[[list[Card]], list[Card]] | None = None) -> Card | None:
+        """Move the card one place `up` or `down` its list, or to the `top` or `bottom`; None if it is there
+        already. With `visible` (given the list, the cards the view shows), up and down pass one of those cards and
+        none the user can't see; top and bottom are the list's own. Moves queue, and each acts on the order the one
+        before left."""
+        async with self._card_turn(card.id) as turn:
+            card = self._current(card, turn)
+            order = self.list_order(card) or []
+            shown = None if visible is None else {c.id for c in visible(order)}
+            pos = new_position(order, card.id, where, shown)
+            if pos is None:
+                return None
+            async with self._busy("save"):
+                updated = await self.backend.move_card(card, card.list_id, pos)
+            turn.last = updated
+            self._replace(updated)
+        return updated
+
+    async def archived_cards(self, board_id: str) -> list[Card]:
+        """A board's archived cards, most recently active first. Not cached."""
+        async with self._busy("archived"):
+            return await self.backend.archived_cards(board_id)
+
+    async def restore_card(self, card: Card) -> Card:
+        """Take the card out of the archive and show it where it belongs (unless a reload while it was being restored
+        has brought it already)."""
+        async with self._busy("save"):
+            restored = await self.backend.restore_card(card)
+        self._removed.pop(restored.id, None)
+        if self._board_fetches:
+            self._made[restored.id] = (next(self._ticks), restored)
+        if (self.snapshot and self.snapshot.board.id == restored.board_id and not self.snapshot.card(restored.id)
+                and any(lst.id == restored.list_id for lst in self.snapshot.lists)):
+            self.snapshot.add_card(restored)
+            self.board_changed.publish(self.snapshot)
+        if (self.work and self.work.me.id in restored.member_ids and not self.work.card(restored.id)
+                and restored.list_id in self.work.lists):
+            self.work.add_card(restored)
+            self.work_changed.publish(self.work)
+        return restored
 
     async def create_label(self, card: Card, name: str) -> Card:
         """Make a new label on the card's board and put it on the card."""

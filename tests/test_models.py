@@ -97,3 +97,10 @@ def test_work_snapshot_add_card() -> None:
     assert work.card("c1") is None
     work.add_card(card)
     assert work.card("c1") == card
+
+
+def test_card_from_api_reads_the_start_date() -> None:
+    data = {"id": "c1", "name": "Fix login", "idList": "l1", "start": "2026-11-18T09:00:00.000Z"}
+    assert Card.from_api(data).start == datetime(2026, 11, 18, 9, tzinfo=UTC)
+    del data["start"]
+    assert Card.from_api(data).start is None

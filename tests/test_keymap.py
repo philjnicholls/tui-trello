@@ -1,6 +1,8 @@
 """`[keys]`: the ids, the checks on an override, and the keys shown in text. No app is running unless a test says so."""
 
+import dataclasses
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from textual.keys import _normalize_key_list
 from textual.screen import Screen
 
 from tui_trello import config
+from tui_trello.backend.demo import DemoBackend
 from tui_trello.config import Settings
 from tui_trello.ui import follow, keymap, tips
 from tui_trello.ui.app import TrelloApp
@@ -228,3 +231,94 @@ def test_readme_lists_every_binding_id() -> None:
 def test_class_bindings_walks_the_classes() -> None:
     ids = {b.id for b in class_bindings(base.ListScreen)}
     assert {"list.filter", "card.archive"} <= ids
+
+
+NEW_KEYS = {"card.rename": "T", "card.dates": "S", "card.move_up": "left_square_bracket",
+            "card.move_down": "right_square_bracket", "card.move_top": "left_curly_bracket",
+            "card.move_bottom": "right_curly_bracket", "board.archived": "U", "app.command_line": "colon",
+            "app.commands": "ctrl+p"}
+
+
+def test_new_card_keys_clash_with_nothing() -> None:
+    default = KeyMap.default()
+    for key_id, key in NEW_KEYS.items():
+        assert default.entries[key_id].keys == [key]
+        places = [place for place in contexts() if any(b.id == key_id for b in place.bindings)]
+        assert places, key_id
+        for place in places:
+            holders = {who for who, _ in default.holders(place, {})[key]}
+            assert holders == {key_id}, f"{key} in {place.name}: {holders}"
+
+
+def test_keyless_command() -> None:
+    default = KeyMap.default()
+    assert default.entries["card.due_complete"].keys == []
+    assert default.fill("{card.due_complete}") == ":card.due_complete"
+    keyed = KeyMap.build({"card.due_complete": "V"})
+    assert keyed.warnings == [] and keyed.textual == {"card.due_complete": "V"}
+    assert keyed.fill("{card.due_complete}") == "V"
+    clash = KeyMap.build({"card.due_complete": "m"})
+    assert len(clash.warnings) == 1 and 'm already does "Move the card to another list"' in clash.warnings[0]
+    assert "card.due_complete keeps no key" in clash.warnings[0]
+    assert clash.textual == {} and clash.fill("{card.due_complete}") == ":card.due_complete"
+
+
+def test_listing_and_table_show_a_keyless_command() -> None:
+    comment = [line for line in KeyMap.default().listing().splitlines() if "card.due_complete" in line]
+    assert len(comment) == 1 and comment[0].startswith('# card.due_complete = ""')
+    assert "(no default key; uncomment and put a key in the quotes, or run :card.due_complete)" in comment[0]
+    line = [line for line in KeyMap.build({"card.due_complete": "V"}).listing().splitlines()
+            if "card.due_complete" in line]
+    assert line[0].startswith('card.due_complete = "V"') and "(default: none)" in line[0]
+    row = [row for row in keymap.markdown_table().splitlines() if "`card.due_complete`" in row]
+    assert "`none`" in row[0]
+
+
+def test_commands_for_a_screen() -> None:
+    from tui_trello.ui.screens.browser import BrowserScreen
+    from tui_trello.ui.screens.notifications import NotificationsScreen
+
+    ids = [key_id for key_id, _ in keymap.commands_for(BrowserScreen)]
+    assert {"card.rename", "card.due_complete", "board.archived", "app.quit", "chord.top"} <= set(ids)
+    assert "app.command_line" not in ids and "notifications.mark_read" not in ids
+    # The notifications view binds only `card.reply`, of the card commands: it has no card pane.
+    assert [key_id for key_id, _ in keymap.commands_for(NotificationsScreen) if key_id.startswith("card.")] == [
+        "card.reply"]
+    assert "notifications.mark_read" in [key_id for key_id, _ in keymap.commands_for(NotificationsScreen)]
+    assert dict(keymap.commands_for(BrowserScreen))["chord.top"] == "motion('top')"
+    assert dict(keymap.commands_for(BrowserScreen))["card.move_up"].action == "reorder('up')"
+    assert keymap.short_name("card.rename") == "rename"
+
+
+async def test_overriding_a_keyless_command_binds_its_key() -> None:
+    app = TrelloApp(DemoBackend(), Settings(default_board="b-product", keys={"card.due_complete": "V"}))
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("l")
+        card = app.screen.current_card()
+        app.store._replace(dataclasses.replace(card, due=datetime.now(UTC) + timedelta(days=3)))
+        await pilot.press("V")
+        await pilot.pause()
+        await pilot.pause()
+        card = app.screen.current_card()
+        assert card.due_complete and app.keymap.warnings == []
+
+
+def test_a_keyless_line_of_the_listing_works_once_uncommented_and_given_a_key() -> None:
+    import tomllib
+
+    line = next(line for line in KeyMap.default().listing().splitlines() if line.startswith("# card.due_complete"))
+    assert "uncomment and put a key in the quotes" in line
+    filled = line.removeprefix("# ").replace('""', '"V"', 1)
+    keys = config.flatten_keys(tomllib.loads("[keys]\n" + filled)["keys"])
+    keymap_ = KeyMap.build(keys)
+    assert keymap_.warnings == [] and keymap_.fill("{card.due_complete}") == "V"
+    refused = KeyMap.build(config.flatten_keys(tomllib.loads("[keys]\n" + line.removeprefix("# "))["keys"]))
+    assert refused.warnings  # as printed, with no key in the quotes, it is not accepted
+
+
+def test_a_keyless_command_names_the_command_lines_current_key() -> None:
+    rebound = KeyMap.build({"app.command_line": "ctrl+o"})
+    assert rebound.fill("{card.due_complete}") == "ctrl+o card.due_complete"
+    assert "run ctrl+o card.due_complete)" in rebound.listing()
+    assert KeyMap.default().fill("{card.due_complete}") == ":card.due_complete"

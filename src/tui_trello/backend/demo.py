@@ -208,6 +208,7 @@ class DemoBackend:
             self._boards[board_id] = self._build(Board(board_id, name, f"https://trello.example/b/{board_id}/{slug}",
                                                        starred), layout, base)
         self._add_links_description()
+        self._seed_start(base)
         now = datetime.now(UTC)  # "1h ago" should read so whatever the time of day
         self._notifications = [self.notification(kind, who, card, now - timedelta(hours=hours), unread, extra)
                                for kind, who, card, hours, unread, extra in NOTIFICATIONS]
@@ -223,6 +224,12 @@ class DemoBackend:
             card_id, "Drag and drop cards with the mouse", done.id, snapshot.board.id,
             "Dropped: the app is keyboard first.", pos=99, url=f"https://trello.example/c/{card_id}",
             last_activity=base - timedelta(days=30), closed=True)]
+
+    def _seed_start(self, base: datetime) -> None:
+        """A start date, so that `--demo` shows the `▷` badge."""
+        snapshot, card = next((s, c) for s in self._boards.values() for c in s.cards
+                              if c.name == "Offline cache for boards")
+        snapshot.replace_card(replace(card, start=base - timedelta(days=2)))
 
     def _add_links_description(self) -> None:
         """Give "Offline cache for boards" a description with a card, comment, attachment, board and web link, which
@@ -381,7 +388,15 @@ class DemoBackend:
     async def move_card(self, card: Card, list_id: str, pos: str = "top") -> Card:
         snapshot, current = self._find(card.id)
         siblings = [c.pos for c in snapshot.cards if c.list_id == list_id and c.id != card.id]
-        new_pos = (min(siblings, default=0) - 1) if pos == "top" else (max(siblings, default=0) + 1)
+        if pos == "top":
+            new_pos = min(siblings, default=0) - 1
+        elif pos == "bottom":
+            new_pos = max(siblings, default=0) + 1
+        else:
+            try:
+                new_pos = float(pos)
+            except ValueError:
+                raise BackendError(f"Not a position: {pos}") from None
         moved = current.with_list(list_id, new_pos)
         snapshot.replace_card(moved)
         return moved
@@ -523,6 +538,37 @@ class DemoBackend:
         updated = replace(current, subscribed=watching)
         snapshot.replace_card(updated)
         return updated
+
+    async def set_due(self, card: Card, due: datetime | None) -> Card:
+        return self._change(card, due=due)
+
+    async def set_start(self, card: Card, start: datetime | None) -> Card:
+        return self._change(card, start=start)
+
+    async def set_due_complete(self, card: Card, complete: bool) -> Card:
+        return self._change(card, due_complete=complete)
+
+    async def rename_card(self, card: Card, name: str) -> Card:
+        return self._change(card, name=name)
+
+    def _change(self, card: Card, **fields: object) -> Card:
+        snapshot, current = self._find(card.id)
+        updated = replace(current, **fields)
+        snapshot.replace_card(updated)
+        return updated
+
+    async def archived_cards(self, board_id: str) -> list[Card]:
+        cards = self._archived.get(board_id, [])
+        return sorted(cards, key=lambda c: c.last_activity or datetime.min.replace(tzinfo=UTC), reverse=True)
+
+    async def restore_card(self, card: Card) -> Card:
+        for board_id, cards in self._archived.items():
+            if found := next((c for c in cards if c.id == card.id), None):
+                cards.remove(found)
+                restored = replace(found, closed=False)
+                self._boards[board_id].cards.append(restored)
+                return restored
+        raise BackendError(f"Card {card.id} isn't archived")
 
     async def create_label(self, board_id: str, name: str, color: str | None) -> Label:
         label = Label(next(self._ids), name, color)
