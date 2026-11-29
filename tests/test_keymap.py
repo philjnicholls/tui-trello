@@ -98,7 +98,7 @@ def test_printable_key_in_a_popup_is_refused() -> None:
 def test_clash_with_a_default_drops_the_override() -> None:
     built = KeyMap.build({"card.archive": "m"})
     assert len(built.warnings) == 1
-    assert 'm already does "Move the card to another list" (card.move) in the browser' in built.warnings[0]
+    assert 'm already does "Move the card to another list or board" (card.move) in the browser' in built.warnings[0]
     assert "the card screen" in built.warnings[0] and "card.archive keeps A" in built.warnings[0]
     assert built.keys("card.archive") == ["A"] and built.textual == {}
 
@@ -239,15 +239,29 @@ NEW_KEYS = {"card.rename": "T", "card.dates": "S", "card.move_up": "left_square_
             "app.commands": "ctrl+p"}
 
 
+NEW_SPRINT_2_KEYS = {"card.copy": "P", "board.list_actions": "H", "board.list_up": "less_than_sign",
+                     "board.list_down": "greater_than_sign", "boards.star": "ctrl+s", "boards.close": "alt+c"}
+KEYLESS_LIST_COMMANDS = ["board.new_list", "board.rename_list", "board.archive_list", "board.list_first",
+                         "board.list_last"]
+
+
 def test_new_card_keys_clash_with_nothing() -> None:
     default = KeyMap.default()
-    for key_id, key in NEW_KEYS.items():
+    for key_id, key in {**NEW_KEYS, **NEW_SPRINT_2_KEYS}.items():
         assert default.entries[key_id].keys == [key]
         places = [place for place in contexts() if any(b.id == key_id for b in place.bindings)]
         assert places, key_id
         for place in places:
             holders = {who for who, _ in default.holders(place, {})[key]}
             assert holders == {key_id}, f"{key} in {place.name}: {holders}"
+
+
+def test_list_commands_have_no_keys_and_fill_as_commands() -> None:
+    default = KeyMap.default()
+    for key_id in KEYLESS_LIST_COMMANDS:
+        assert default.entries[key_id].keys == []
+        assert default.fill("{" + key_id + "}") == f":{key_id}"
+    assert KeyMap.build({}).warnings == []
 
 
 def test_keyless_command() -> None:
@@ -258,7 +272,7 @@ def test_keyless_command() -> None:
     assert keyed.warnings == [] and keyed.textual == {"card.due_complete": "V"}
     assert keyed.fill("{card.due_complete}") == "V"
     clash = KeyMap.build({"card.due_complete": "m"})
-    assert len(clash.warnings) == 1 and 'm already does "Move the card to another list"' in clash.warnings[0]
+    assert len(clash.warnings) == 1 and 'm already does "Move the card to another list' in clash.warnings[0]
     assert "card.due_complete keeps no key" in clash.warnings[0]
     assert clash.textual == {} and clash.fill("{card.due_complete}") == ":card.due_complete"
 
@@ -279,7 +293,8 @@ def test_commands_for_a_screen() -> None:
     from tui_trello.ui.screens.notifications import NotificationsScreen
 
     ids = [key_id for key_id, _ in keymap.commands_for(BrowserScreen)]
-    assert {"card.rename", "card.due_complete", "board.archived", "app.quit", "chord.top"} <= set(ids)
+    assert {"card.rename", "card.due_complete", "board.archived", "app.quit", "chord.top", "card.copy",
+            "board.new_list"} <= set(ids)
     assert "app.command_line" not in ids and "notifications.mark_read" not in ids
     # The notifications view binds only `card.reply`, of the card commands: it has no card pane.
     assert [key_id for key_id, _ in keymap.commands_for(NotificationsScreen) if key_id.startswith("card.")] == [

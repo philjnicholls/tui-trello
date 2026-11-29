@@ -7,7 +7,8 @@ import pytest
 
 from conftest import bearer_auth
 from tui_trello.backend import BackendError
-from tui_trello.backend.trello import CARD_FIELDS, TrelloBackend
+from tui_trello.backend.trello import CARD_FIELDS, COPY_KEEPS, TrelloBackend
+from tui_trello.models import Board, CardList
 
 PAYLOADS = {
     "/1/boards/b1": {"id": "b1", "name": "Roadmap"},
@@ -517,3 +518,118 @@ async def test_move_card_to_a_numeric_position() -> None:
     card = (await backend.board_snapshot("b1")).cards[0]
     await backend.move_card(card, "l1", "1.5")
     assert requests[-1].url.params["pos"] == "1.5" and requests[-1].url.params["idList"] == "l1"
+
+
+def make_recording_backend(requests: list[httpx.Request], replies: dict[tuple[str, str], object]) -> TrelloBackend:
+    """A backend whose replies are by (method, path); anything else is an empty object."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=replies.get((request.method, request.url.path), {}))
+
+    return TrelloBackend(bearer_auth(), transport=httpx.MockTransport(handler))
+
+
+LIST_REPLY = {"id": "l3", "name": "Ideas", "idBoard": "b1", "pos": 1.5}
+
+
+async def test_lists_are_open_ones_by_pos() -> None:
+    requests: list[httpx.Request] = []
+    lists = await make_backend(requests).lists("b1")
+    assert [lst.name for lst in lists] == ["To do", "Done"]
+    assert (requests[-1].method, requests[-1].url.path, requests[-1].url.params["filter"]) == (
+        "GET", "/1/boards/b1/lists", "open")
+
+
+async def test_create_list_sends_the_name_in_the_body() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("POST", "/1/lists"): LIST_REPLY})
+    created = await backend.create_list("b1", "Ideas", "12.5")
+    assert (created.id, created.name, created.board_id, created.pos) == ("l3", "Ideas", "b1", 1.5)
+    assert json.loads(requests[-1].content) == {"name": "Ideas", "idBoard": "b1", "pos": "12.5"}
+    assert "name" not in requests[-1].url.params
+
+
+async def test_rename_archive_and_move_a_list() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("PUT", "/1/lists/l3"): LIST_REPLY})
+    card_list = CardList("l3", "Old", "b1", 1)
+    assert (await backend.rename_list(card_list, "Ideas")).name == "Ideas"
+    assert (requests[-1].method, requests[-1].url.path, json.loads(requests[-1].content)) == (
+        "PUT", "/1/lists/l3", {"name": "Ideas"})
+    await backend.archive_list(card_list)
+    assert (requests[-1].method, requests[-1].url.params["closed"]) == ("PUT", "true")
+    await backend.move_list(card_list, "top")
+    assert (requests[-1].method, requests[-1].url.path, requests[-1].url.params["pos"]) == ("PUT", "/1/lists/l3", "top")
+
+
+async def test_move_card_to_board() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("PUT", "/1/cards/c1"): {
+        "id": "c1", "name": "Card", "idList": "l9", "idBoard": "b2"}})
+    snapshot = await make_backend([]).board_snapshot("b1")
+    moved = await backend.move_card_to_board(snapshot.cards[0], "b2", "l9")
+    assert (moved.board_id, moved.list_id) == ("b2", "l9")
+    params = requests[-1].url.params
+    assert (requests[-1].method, params["idBoard"], params["idList"], params["pos"]) == ("PUT", "b2", "l9", "top")
+    assert params["fields"] == CARD_FIELDS
+
+
+async def test_copy_card_keeps_everything_but_comments() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("POST", "/1/cards"): {
+        "id": "c9", "name": "Copy", "idList": "l1", "idBoard": "b1"}})
+    snapshot = await make_backend([]).board_snapshot("b1")
+    copy = await backend.copy_card(snapshot.cards[0], "l1", "Copy", "12.5")
+    assert copy.id == "c9"
+    assert json.loads(requests[-1].content) == {"idCardSource": "c1", "idList": "l1", "name": "Copy", "pos": "12.5",
+                                                 "keepFromSource": COPY_KEEPS}
+    assert "comments" not in COPY_KEEPS.split(",") and "checklists" in COPY_KEEPS.split(",")
+    assert requests[-1].url.params["fields"] == CARD_FIELDS
+
+
+async def test_create_and_close_a_board() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("POST", "/1/boards"): {
+        "id": "b9", "name": "Garden", "url": "https://trello.com/b/b9/garden"}})
+    board = await backend.create_board("Garden")
+    assert (board.id, board.name, board.starred) == ("b9", "Garden", False)
+    assert json.loads(requests[-1].content) == {"name": "Garden"}
+    await backend.close_board("b9")
+    assert (requests[-1].method, requests[-1].url.path, requests[-1].url.params["closed"]) == (
+        "PUT", "/1/boards/b9", "true")
+
+
+async def test_starring_a_board_posts_a_star_when_there_is_none() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("GET", "/1/members/me/boardStars"): [
+        {"id": "s1", "idBoard": "other", "pos": 1}]})
+    board = Board("b1", "Roadmap")
+    assert (await backend.set_starred(board, True)).starred
+    assert [(r.method, r.url.path) for r in requests] == [("GET", "/1/members/me/boardStars"),
+                                                          ("POST", "/1/members/me/boardStars")]
+    assert requests[-1].url.params["idBoard"] == "b1" and requests[-1].url.params["pos"] == "bottom"
+
+
+async def test_starring_a_starred_board_sends_nothing_after_the_lookup() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("GET", "/1/members/me/boardStars"): [{"id": "s1", "idBoard": "b1"}]})
+    assert (await backend.set_starred(Board("b1", "Roadmap", starred=True), True)).starred
+    assert [r.method for r in requests] == ["GET"]
+
+
+async def test_unstarring_deletes_the_star_of_that_board() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_recording_backend(requests, {("GET", "/1/members/me/boardStars"): [
+        {"id": "s1", "idBoard": "other"}, {"id": "s2", "idBoard": "b1"}]})
+    assert not (await backend.set_starred(Board("b1", "Roadmap", starred=True), False)).starred
+    assert (requests[-1].method, requests[-1].url.path) == ("DELETE", "/1/members/me/boardStars/s2")
+    requests.clear()
+    await backend.set_starred(Board("b3", "Unstarred already"), False)
+    assert [r.method for r in requests] == ["GET"]
+
+
+async def test_boards_come_starred_first_then_by_name() -> None:
+    backend = make_recording_backend([], {("GET", "/1/members/me/boards"): [
+        {"id": "b1", "name": "beta"}, {"id": "b2", "name": "Zed", "starred": True},
+        {"id": "b3", "name": "Alpha"}]})
+    assert [b.name for b in await backend.boards()] == ["Zed", "Alpha", "beta"]

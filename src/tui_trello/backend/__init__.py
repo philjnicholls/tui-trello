@@ -15,6 +15,7 @@ from tui_trello.models import (
     Board,
     BoardSnapshot,
     Card,
+    CardList,
     CardPreview,
     CheckItem,
     Checklist,
@@ -56,11 +57,31 @@ class Backend(Protocol):
     # `pos` is "top", "bottom" or a number written as text
     async def move_card(self, card: Card, list_id: str, pos: str = "top") -> Card: ...
 
+    async def move_card_to_board(self, card: Card, board_id: str, list_id: str, pos: str = "top") -> Card: ...
+
+    async def copy_card(self, card: Card, list_id: str, name: str, pos: str = "top") -> Card: ...  # not comments
+
     async def create_card(self, list_id: str, name: str, desc: str = "", *, pos: str = "bottom") -> Card: ...
 
     async def archive_card(self, card: Card) -> Card: ...  # the card as Trello now has it, `closed`
 
     async def delete_card(self, card_id: str) -> None: ...  # for good
+
+    async def lists(self, board_id: str) -> list[CardList]: ...  # open lists, by pos
+
+    async def create_list(self, board_id: str, name: str, pos: str = "bottom") -> CardList: ...
+
+    async def rename_list(self, card_list: CardList, name: str) -> CardList: ...
+
+    async def archive_list(self, card_list: CardList) -> CardList: ...  # its cards leave the board with it
+
+    async def move_list(self, card_list: CardList, pos: str) -> CardList: ...
+
+    async def create_board(self, name: str) -> Board: ...
+
+    async def close_board(self, board_id: str) -> None: ...  # trello.com can reopen it
+
+    async def set_starred(self, board: Board, starred: bool) -> Board: ...  # the logged-in member's star
 
     async def add_comment(self, card_id: str, text: str) -> Comment: ...
 

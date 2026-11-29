@@ -21,7 +21,12 @@ TIPS = (
     "`{card.react}` reacts to a comment with an emoji; picking one you gave takes it off.",
     "`{list.new_card}` makes a new card: on the highlighted list in the browser, or pick the list in triage and my "
     "work.",
-    "`{card.move}` moves a card to another list; `{card.archive}` archives it.",
+    "`{card.move}` moves a card to another list, or to another board (the last row); `{card.archive}` archives it.",
+    "`{card.copy}` copies a card, with its checklists and labels but not its comments, to any list or board.",
+    "`{board.list_actions}` opens the list menu: new list, rename, archive; `{board.list_up}` and "
+    "`{board.list_down}` move the list along the board.",
+    "In the board picker (`{app.boards}`), type a new name to make a board, `{boards.star}` stars the highlighted "
+    "one, `{boards.close}` closes it.",
     "`{card.dates}` sets a card's due and start dates (`fri`, `+2w`, `3 dec 17:00`); `{card.rename}` renames it; "
     "`{card.due_complete}` marks the due date complete.",
     "`{card.move_up}` and `{card.move_down}` move a card up or down its list, `{card.move_top}` and "

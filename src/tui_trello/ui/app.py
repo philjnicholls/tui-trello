@@ -25,7 +25,6 @@ import asyncio
 import logging
 import time
 
-from rich.text import Text
 from textual import events, work
 from textual.app import App
 from textual.binding import Binding
@@ -52,7 +51,7 @@ from tui_trello.ui.screens.keys import KeysScreen
 from tui_trello.ui.screens.mywork import MyWorkScreen
 from tui_trello.ui.screens.news import NewsScreen
 from tui_trello.ui.screens.notifications import NotificationsScreen
-from tui_trello.ui.screens.picker import Choice, PickerScreen
+from tui_trello.ui.screens.picker import BoardPickerScreen
 from tui_trello.ui.screens.preview import LinkPreviewScreen, previewable
 from tui_trello.ui.screens.search import SearchScreen
 from tui_trello.ui.screens.triage import TriageScreen
@@ -155,7 +154,12 @@ class TrelloApp(App):
         self.previewing: set[tuple] = set()
         self.root_preview = False  # a preview not opened from inside another is being pushed or is open
 
+    def board_changed(self, snapshot) -> None:
+        if snapshot is None:  # the open board was closed
+            self.sub_title = ""
+
     async def on_mount(self) -> None:
+        self.store.board_changed.subscribe(self, self.board_changed)
         await self.switch_mode(self.settings.layout)
         if problems := self.settings.warnings + self.keymap.warnings:
             more = [f"and {len(problems) - 5} more: run `tui-trello keys`"] if len(problems) > 5 else []
@@ -411,15 +415,8 @@ class TrelloApp(App):
 
     @work
     async def action_pick_board(self) -> None:
-        async def choices() -> list[Choice[str]]:
-            unread = self.store.unread_by_board()
-            return [Choice(with_emoji(board.name), board.id, "★" if board.starred else "",
-                           Text.assemble(render.unread_badge(unread[board.id]), " ") if unread[board.id] else None,
-                           search=board.name)
-                    for board in await self.store.boards()]
-
         # Opens straight away; typing while the boards load is kept.
-        if board_id := await self.push_screen_wait(PickerScreen("Open board", choices)):
+        if board_id := await self.push_screen_wait(BoardPickerScreen()):
             if self.current_mode == "mywork":
                 await self.switch_mode("browser")
             self.open_board(board_id)

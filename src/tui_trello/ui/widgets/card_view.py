@@ -114,7 +114,7 @@ class CardView(VerticalScroll):
             self.tip = (self.tip + 1) % len(TIPS)
             self.show_tip()
 
-    def show(self, card: Card | None, context: CardContext, comment_id: str = "") -> None:
+    def show(self, card: Card | None, context: CardContext | None, comment_id: str = "") -> None:
         """Draw the card. With `comment_id`, mark that comment and scroll to it once the comments are in."""
         same_card = card is not None and self.card is not None and card.id == self.card.id
         if not same_card:
@@ -127,7 +127,7 @@ class CardView(VerticalScroll):
         if not same_card:  # a redraw of the card keeps the view where it is
             self.scroll_home(animate=False)
         self.set_class(card is None, "empty")
-        if card is None:
+        if card is None or context is None:
             return
         self.query_one("#card-title", Static).update(BidiText(with_emoji(card.name)))
         self.show_meta(card, context)

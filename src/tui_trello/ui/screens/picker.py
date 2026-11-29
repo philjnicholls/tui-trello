@@ -3,6 +3,7 @@ prompt (comments, descriptions)."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import webbrowser
 from collections.abc import Awaitable, Callable
@@ -23,15 +24,16 @@ from textual.timer import Timer
 from textual.widgets import Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 
+from tui_trello import links
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
 from tui_trello.files import human_size
 from tui_trello.mentions import candidates, typing_mention
-from tui_trello.models import Attachment, Card, Checklist, Member
+from tui_trello.models import Attachment, Board, Card, Checklist, Member
 from tui_trello.ui import clipboard, keymap, markdown
 from tui_trello.ui.bidi import BidiText, has_rtl
 from tui_trello.ui.commands import match_score
-from tui_trello.ui.render import ago
+from tui_trello.ui.render import ago, unread_badge
 
 T = TypeVar("T")
 
@@ -504,6 +506,118 @@ class LabelPickerScreen(PickerScreen):
         self.refilter()
         if highlighted is not None and not isinstance(value, tuple):
             self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
+
+
+class BoardPickerScreen(PickerScreen[str]):
+    """The boards: Enter dismisses with the highlighted one's id, for the caller to open; typing a name no board has
+    offers to make one (and dismisses with its id). The picker stays open for ctrl+s, which stars or unstars the
+    highlighted board, and alt+c, which closes it after asking."""
+
+    HINT = "enter: open · a new name makes a board · {boards.star}: star · {boards.close}: close"
+
+    BINDINGS = [
+        Binding("ctrl+s", "star", "Star", show=False, id="boards.star"),
+        # priority, as alt+p is in `LinkPickerScreen`: the terminal's ESC then c would be typed into the filter box.
+        Binding("alt+c", "close_board", "Close board", show=False, priority=True, id="boards.close"),
+    ]
+
+    def __init__(self) -> None:
+        self.boards: dict[str, Board] = {}
+        self.making = ""  # the name of the board being made: another Enter must not make a second
+        self.starring = asyncio.Lock()  # star toggles go one at a time, each from the state the one before left
+        super().__init__("Open board", self.board_choices)
+
+    async def board_choices(self) -> list[Choice]:
+        store = self.app.store
+        unread = store.unread_by_board()
+        boards = await store.boards()
+        self.boards = {board.id: board for board in boards}
+        return [Choice(with_emoji(board.name), board.id, "★" if board.starred else "",
+                       Text.assemble(unread_badge(unread[board.id]), " ") if unread[board.id] else None,
+                       search=board.name)
+                for board in boards]
+
+    def extras(self, query: str) -> list[Choice]:
+        name = " ".join(query.split())
+        if not name or any(name.lower() == board.name.lower() for board in self.boards.values()):
+            return []
+        return [Choice(f"new board “{name}”", ("new", name), marker=Text("+ ", style="bold green"))]
+
+    def choose(self, choice: Choice) -> None:
+        if isinstance(choice.value, tuple):  # ("new", name)
+            if self.making:
+                self.notify(f"Still making “{with_emoji(self.making)}”…", markup=False)
+            else:
+                self.making = choice.value[1]
+                self.make_board(choice.value[1])
+        else:
+            self.dismiss(choice.value)
+
+    def highlighted_board(self) -> Board | None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is None or highlighted >= len(self.shown):
+            return None
+        return self.boards.get(self.shown[highlighted].value)  # None for the "new board" row
+
+    @work(group="make_board")
+    async def make_board(self, name: str) -> None:
+        try:
+            board = await self.app.store.create_board(name)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        finally:
+            self.making = ""
+        self.notify(f"Made board “{with_emoji(board.name)}”", markup=False)
+        self.dismiss(board.id)
+
+    async def reload(self, keep: str | None) -> None:
+        """Redraw the rows after a change, with the highlight on board `keep` if it is still there."""
+        highlighted = self.query_one(OptionList).highlighted or 0
+        self.choices = await self.board_choices()
+        self.refilter()
+        options = self.query_one(OptionList)
+        row = next((n for n, choice in enumerate(self.shown) if choice.value == keep), None)
+        if row is None and self.shown:
+            row = min(highlighted, len(self.shown) - 1)
+        options.highlighted = row
+
+    @work(group="boards")
+    async def action_star(self) -> None:
+        board = self.highlighted_board()
+        if not board:
+            return
+        async with self.starring:
+            board = self.boards.get(board.id, board)  # as the toggle before left it
+            try:
+                updated = await self.app.store.toggle_star(board)
+            except BackendError as exc:
+                self.notify(str(exc), severity="error", markup=False)
+                return
+            self.notify(f"Starred “{with_emoji(board.name)}”" if updated.starred
+                        else f"Unstarred “{with_emoji(board.name)}”", markup=False)
+            await self.reload(board.id)
+
+    @work(group="boards")
+    async def action_close_board(self) -> None:
+        board = self.highlighted_board()
+        if not board:
+            return
+        store = self.app.store
+        message = "It leaves your boards and My work. It can be reopened on trello.com."
+        default = getattr(getattr(self.app, "settings", None), "default_board", None)
+        if default and default in (board.id, links.short_link(board.url, store.link_hosts)):
+            message += " It is your default_board: the next start-up can't open it."
+        name = with_emoji(board.name)
+        if not await self.app.push_screen_wait(ConfirmScreen(f"Close board “{name}”?", message, "close")):
+            return
+        try:
+            await store.close_board(board)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Closed “{name}”", markup=False)
+        await self.reload(None)
 
 
 class MemberPickerScreen(PickerScreen):

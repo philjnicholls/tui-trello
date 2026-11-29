@@ -3,14 +3,6 @@
 Ordered by how much each item helps users: earlier sprints fill gaps people hit every day; later ones are polish,
 rarer workflows and internal tidying.
 
-## Sprint 2: lists, boards and moving work around
-
-Structural editing, so a board can be run without opening Trello in a browser.
-
-* feat create, rename, archive and reorder lists
-* feat move a card to another board, and copy a card
-* feat create and close boards; star and unstar a board
-
 ## Sprint 3: finishing half-done features
 
 Things that can be created but not then fixed or removed, plus the data-loss and noise bugs users notice.

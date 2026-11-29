@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import count
 from pathlib import Path
+from typing import Protocol
 
 from textual.dom import DOMNode
 from textual.signal import Signal
@@ -37,6 +38,7 @@ from tui_trello.models import (
     Notification,
     WorkSnapshot,
     checklist_badge,
+    sort_boards,
 )
 
 # Trello's label colours, in the order new labels take them.
@@ -53,12 +55,28 @@ class NewCardDraft:
     free: int
 
 
-def new_position(cards: list[Card], card_id: str, where: str, visible: set[str] | None = None) -> str | None:
+class Placed(Protocol):
+    """Anything Trello orders by `pos`: a card in its list, a list on its board."""
+
+    id: str
+    pos: float
+
+
+def position_after(items: Sequence[Placed], item_id: str | None) -> str:
+    """The `pos` that puts a new list (or a copy of a card) just after the one with id `item_id`: the midpoint
+    between it and the next one, or "bottom" if it is the last, or there is none. `items` is in Trello's order."""
+    index = next((n for n, item in enumerate(items) if item.id == item_id), None)
+    if index is None or index == len(items) - 1:
+        return "bottom"
+    return str((items[index].pos + items[index + 1].pos) / 2)
+
+
+def new_position(cards: Sequence[Placed], card_id: str, where: str, visible: set[str] | None = None) -> str | None:
     """The `pos` that moves the card one place `up` or `down` its list, or to the `top` or `bottom`; `cards` is the
-    list in Trello's order. None if it is there already. Up and down move past exactly one card of `visible` (the
-    ids a filter shows; default all) and none hidden: the pos is "top" or "bottom" only when the card becomes first or
-    last of the whole list, else the midpoint of the two real cards it lands between. Top and bottom are those of
-    the whole list."""
+    list in Trello's order (lists move the same way on their board). None if it is there already. Up and down move
+    past exactly one card of `visible` (the ids a filter shows; default all) and none hidden: the pos is "top" or
+    "bottom" only when the card becomes first or last of the whole list, else the midpoint of the two real cards it
+    lands between. Top and bottom are those of the whole list."""
     index = next((n for n, card in enumerate(cards) if card.id == card_id), None)
     if index is None:
         return where if where in ("top", "bottom") and not cards else None
@@ -102,7 +120,8 @@ class Store:
         self._card_turns: dict[str, _CardTurn] = {}
         self.snapshot: BoardSnapshot | None = None
         self.work: WorkSnapshot | None = None
-        self.board_changed: Signal[BoardSnapshot] = Signal(owner, "board_changed")
+        self.board_changed: Signal[BoardSnapshot | None] = Signal(owner, "board_changed")
+        self.loading_changed: Signal[bool] = Signal(owner, "loading_changed")  # a board starts loading, nothing open
         self.work_changed: Signal[WorkSnapshot] = Signal(owner, "work_changed")
         self.notifications: list[Notification] | None = None  # newest first
         self.notifications_changed: Signal[list[Notification]] = Signal(owner, "notifications_changed")
@@ -121,6 +140,8 @@ class Store:
         # it started or was made: a fetch can have missed only the cards made after it started.
         self._ticks = count()
         self._board_fetches: set[int] = set()
+        self.board_loading = 0  # `open_board` calls under way: with none open, the screens don't say "no board open"
+        self.closed_boards: set[str] = set()  # boards closed in this session, for card screens to go back from
         self._made: dict[str, tuple[int, Card]] = {}
         self._removed: dict[str, int] = {}  # likewise, the cards archived or deleted while one was, with the tick
         self._failed_card_drafts: dict[str, str] = {}  # the new-card draft that failed last, by list
@@ -146,9 +167,20 @@ class Store:
                 self._boards = await self.backend.boards()
         return self._boards
 
+    async def lists(self, board_id: str) -> list[CardList]:
+        """The board's open lists, for choosing where a card goes. Not cached."""
+        if self.snapshot and self.snapshot.board.id == board_id:
+            return self.snapshot.lists
+        async with self._busy("lists"):
+            return await self.backend.lists(board_id)
+
     async def open_board(self, board_id: str) -> BoardSnapshot:
         started = next(self._ticks)
         self._board_fetches.add(started)
+        self.board_loading += 1
+        if self.snapshot is None and self.board_loading == 1:
+            self.loading_changed.publish(True)  # the screens stop saying "no board open"
+        opened = False
         try:
             async with self._busy("board"):
                 snapshot = await self.backend.board_snapshot(board_id)
@@ -160,8 +192,12 @@ class Store:
             for card_id in self._removed_since(started):
                 if snapshot.card(card_id):
                     snapshot.remove_card(card_id)
+            opened = True
         finally:
             self._fetch_done(started)
+            self.board_loading -= 1
+            if not opened and self.board_loading == 0 and self.snapshot is None:
+                self.board_changed.publish(None)  # nothing is open or coming, however it ended: say so
         self.snapshot = snapshot
         self._comments.clear()
         self._checklists.clear()
@@ -661,6 +697,165 @@ class Store:
                 updated = await self.backend.move_card(card, card.list_id, pos)
             turn.last = updated
             self._replace(updated)
+        return updated
+
+    async def move_card_to_board(self, card: Card, board_id: str, list_id: str, board: Board | None = None,
+                                 card_list: CardList | None = None) -> Card:
+        """Move the card to the top of a list on another board (or this one), and show it where it is now: it leaves
+        the open board unless that is its new one, and my work has it in its new place if you are on it (`board` and
+        `card_list`, if given, are added to my work when it doesn't know them yet)."""
+        async with self._busy("save"):
+            moved = await self.backend.move_card_to_board(card, board_id, list_id)
+        self._made.pop(card.id, None)
+        if self.snapshot and self.snapshot.board.id == moved.board_id:
+            self._removed.pop(moved.id, None)
+            if self._board_fetches:
+                self._made[moved.id] = (next(self._ticks), moved)
+            if self.snapshot.card(moved.id):
+                self.snapshot.replace_card(moved)
+            else:
+                self.snapshot.add_card(moved)
+            self.board_changed.publish(self.snapshot)
+        elif self.snapshot and self.snapshot.card(card.id):
+            if self._board_fetches:
+                self._removed[card.id] = next(self._ticks)  # a reload under way may still have it on the old board
+            self.snapshot.remove_card(card.id)
+            self.board_changed.publish(self.snapshot)
+        if self.work:
+            here = self.work.me.id in moved.member_ids and (
+                moved.list_id in self.work.lists or (card_list is not None and board is not None))
+            if here and card_list and moved.list_id not in self.work.lists:
+                self.work.lists[moved.list_id] = card_list
+            if here and board and moved.board_id not in self.work.boards:
+                self.work.boards[moved.board_id] = board
+            if here and self.work.card(moved.id):
+                self.work.replace_card(moved)
+                self.work_changed.publish(self.work)
+            elif here:
+                self.work.add_card(moved)
+                self.work_changed.publish(self.work)
+            elif self.work.card(moved.id):
+                self.work.remove_card(moved.id)
+                self.work_changed.publish(self.work)
+        return moved
+
+    async def copy_card(self, card: Card, card_list: CardList, name: str, pos: str = "top") -> Card:
+        """Copy the card, but for its comments, to `card_list` under `name`, and show the copy if its board is open
+        (unless a reload while it was being made has brought it already), and in my work if you are on it."""
+        async with self._busy("save"):
+            copy = await self.backend.copy_card(card, card_list.id, name, pos)
+        if self._board_fetches:
+            self._made[copy.id] = (next(self._ticks), copy)
+        if self.snapshot and self.snapshot.board.id == copy.board_id and not self.snapshot.card(copy.id):
+            self.snapshot.add_card(copy)
+            self.board_changed.publish(self.snapshot)
+        if (self.work and self.work.me.id in copy.member_ids and copy.list_id in self.work.lists
+                and not self.work.card(copy.id)):
+            self.work.add_card(copy)
+            self.work_changed.publish(self.work)
+        return copy
+
+    def list_in_order(self, card_list: CardList) -> CardList:
+        """The list as the open board (else my work) has it now, else as given."""
+        if self.snapshot and (found := next((lst for lst in self.snapshot.lists if lst.id == card_list.id), None)):
+            return found
+        return self.work.lists.get(card_list.id, card_list) if self.work else card_list
+
+    async def create_list(self, board_id: str, name: str, after: CardList | None = None) -> CardList:
+        """Make a list just after `after` (at the end if it is last, or there is none)."""
+        pos = "bottom"
+        if self.snapshot and self.snapshot.board.id == board_id:
+            pos = position_after(self.snapshot.lists, after.id if after else None)
+        async with self._busy("save"):
+            card_list = await self.backend.create_list(board_id, name, pos)
+        self._list_replaced(card_list)
+        return card_list
+
+    async def rename_list(self, card_list: CardList, name: str) -> CardList:
+        async with self._card_turn(card_list.id):
+            async with self._busy("save"):
+                updated = await self.backend.rename_list(self.list_in_order(card_list), name)
+            self._list_replaced(updated)
+        return updated
+
+    async def reorder_list(self, card_list: CardList, where: str) -> CardList | None:
+        """Move the list one place `up` (towards the start) or `down`, or to the `first` or `last`; None if it is
+        there already. Moves queue, and each acts on the order the one before left."""
+        async with self._card_turn(card_list.id):
+            card_list = self.list_in_order(card_list)
+            order = self.snapshot.lists if self.snapshot and self.snapshot.board.id == card_list.board_id else []
+            pos = new_position(order, card_list.id, {"first": "top", "last": "bottom"}.get(where, where))
+            if pos is None:
+                return None
+            async with self._busy("save"):
+                updated = await self.backend.move_list(card_list, pos)
+            self._list_replaced(updated)
+        return updated
+
+    async def archive_list(self, card_list: CardList) -> CardList:
+        """Archive the list, and take it and its cards out of every loaded snapshot."""
+        async with self._busy("save"):
+            archived = await self.backend.archive_list(card_list)
+        if self.snapshot and any(lst.id == card_list.id for lst in self.snapshot.lists):
+            self.snapshot.remove_list(card_list.id)
+            self.board_changed.publish(self.snapshot)
+        if self.work and card_list.id in self.work.lists:
+            del self.work.lists[card_list.id]
+            self.work.cards = [c for c in self.work.cards if c.list_id != card_list.id]
+            self.work_changed.publish(self.work)
+        return archived
+
+    def _list_replaced(self, card_list: CardList) -> None:
+        """Patch the list (new, renamed or moved) into the open board and my work, and tell their screens."""
+        if self.snapshot and self.snapshot.board.id == card_list.board_id:
+            if any(lst.id == card_list.id for lst in self.snapshot.lists):
+                self.snapshot.replace_list(card_list)
+            else:
+                self.snapshot.add_list(card_list)
+            self.board_changed.publish(self.snapshot)
+        if self.work and (card_list.id in self.work.lists or card_list.board_id in self.work.boards):
+            self.work.lists[card_list.id] = card_list
+            self.work_changed.publish(self.work)
+
+    async def create_board(self, name: str) -> Board:
+        async with self._busy("save"):
+            board = await self.backend.create_board(name)
+        if self._boards is not None:
+            self._boards = sort_boards([*self._boards, board])
+        return board
+
+    async def close_board(self, board: Board) -> None:
+        """Close the board on Trello and drop it from the board list and my work. If it is the open board, nothing
+        is open any more: `board_changed` is published with None."""
+        async with self._busy("save"):
+            await self.backend.close_board(board.id)
+        if self._boards is not None:
+            self._boards = [b for b in self._boards if b.id != board.id]
+        self.closed_boards.add(board.id)
+        self._labels.pop(board.id, None)
+        self._members.pop(board.id, None)
+        if self.work:
+            self.work.remove_board(board.id)
+            self.work_changed.publish(self.work)
+        if self.snapshot and self.snapshot.board.id == board.id:
+            self.snapshot = None
+            self._comments.clear()
+            self._checklists.clear()
+            self._attachments.clear()
+            self.board_changed.publish(None)
+
+    async def toggle_star(self, board: Board) -> Board:
+        """Star the board, or unstar it, for the logged-in member."""
+        async with self._busy("save"):
+            updated = await self.backend.set_starred(board, not board.starred)
+        if self._boards is not None:
+            self._boards = sort_boards(updated if b.id == updated.id else b for b in self._boards)
+        if self.snapshot and self.snapshot.board.id == updated.id:
+            self.snapshot.board = updated
+            self.board_changed.publish(self.snapshot)
+        if self.work and updated.id in self.work.boards:
+            self.work.boards[updated.id] = updated
+            self.work_changed.publish(self.work)
         return updated
 
     async def archived_cards(self, board_id: str) -> list[Card]:

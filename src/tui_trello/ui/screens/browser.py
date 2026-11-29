@@ -76,6 +76,7 @@ class BrowserScreen(BoardScreen):
 
     def redraw(self) -> None:
         if not (snapshot := self.snapshot):
+            self.show_no_board()
             return
         lists = self.query_one("#lists", OptionList)
         unread = self.app.store.unread_by_card()
@@ -90,6 +91,15 @@ class BrowserScreen(BoardScreen):
         if ids:
             lists.highlighted = ids.index(self.list_id) if self.list_id in ids else 0
         self.show_list()
+
+    def show_no_board(self) -> None:
+        """Nothing is open (the open board was closed): empty both columns and the preview, and say so."""
+        self.query_one("#lists", OptionList).clear_options()
+        self.query_one("#cards", OptionList).clear_options()
+        self.cards = []
+        self.list_id = None
+        self.query_one("#crumbs", Static).update(self.no_board_text())
+        self.query_one(CardView).show(None, None)
 
     def count(self, list_id: str) -> int:
         return len(self.matching(list_id))
@@ -160,6 +170,15 @@ class BrowserScreen(BoardScreen):
     def current_card(self) -> Card | None:
         highlighted = self.query_one("#cards", OptionList).highlighted
         return self.cards[highlighted] if highlighted is not None and highlighted < len(self.cards) else None
+
+    def current_list(self) -> CardList | None:
+        snapshot = self.snapshot
+        return next((lst for lst in snapshot.lists if lst.id == self.list_id), None) if snapshot else None
+
+    def select_list(self, list_id: str) -> None:
+        if self.snapshot and (ids := [lst.id for lst in self.snapshot.lists]) and list_id in ids:
+            self.list_id = list_id
+            self.query_one("#lists", OptionList).highlighted = ids.index(list_id)
 
     def focus_list(self) -> None:
         self.query_one("#cards" if self.cards else "#lists", OptionList).focus()

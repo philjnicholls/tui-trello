@@ -69,6 +69,9 @@ class TriageScreen(BoardScreen):
 
     def redraw(self) -> None:
         if not (snapshot := self.snapshot):
+            self.query_one(DataTable).clear()
+            self.rows = []
+            self.query_one("#status", Static).update(self.no_board_text())
             return
         table = self.query_one(DataTable)
         current = self.current_card()
@@ -102,6 +105,12 @@ class TriageScreen(BoardScreen):
             return None
         row = self.query_one(DataTable).cursor_row
         return self.rows[row] if 0 <= row < len(self.rows) else None
+
+    def current_list(self) -> CardList | None:
+        card, snapshot = self.current_card(), self.snapshot
+        if not (card and snapshot):
+            return None
+        return next((lst for lst in snapshot.lists if lst.id == card.list_id), None)
 
     # -- actions ------------------------------------------------------------------------------------------------
 

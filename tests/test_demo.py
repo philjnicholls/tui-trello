@@ -120,3 +120,98 @@ async def test_archived_cards_and_restore() -> None:
     assert await backend.archived_cards("b-product") == []
     with pytest.raises(BackendError):
         await backend.restore_card(archived[0])
+
+
+async def test_create_rename_move_and_archive_a_list() -> None:
+    backend = DemoBackend()
+    before = await backend.board_snapshot("b-product")
+    first, second = before.lists[0], before.lists[1]
+    middle = await backend.create_list("b-product", "Ideas", str((first.pos + second.pos) / 2))
+    lists = (await backend.board_snapshot("b-product")).lists
+    assert [lst.name for lst in lists][:3] == [first.name, "Ideas", second.name]
+    assert (await backend.create_list("b-product", "Last")).pos > lists[-1].pos
+    assert (await backend.lists("b-product"))[-1].name == "Last"
+    assert (await backend.rename_list(middle, "Better")).name == "Better"
+    await backend.move_list(middle, "top")
+    assert (await backend.board_snapshot("b-product")).lists[0].name == "Better"
+    with pytest.raises(BackendError):
+        await backend.move_list(middle, "soon")
+    with pytest.raises(BackendError):
+        await backend.create_list("b-gone", "Nope")
+
+    doing = next(lst for lst in lists if lst.name == "Doing")
+    in_doing = {c.id for c in before.cards if c.list_id == doing.id}
+    assert in_doing and (await backend.my_work()).cards
+    await backend.archive_list(doing)
+    after = await backend.board_snapshot("b-product")
+    assert doing.id not in {lst.id for lst in after.lists} and not in_doing & {c.id for c in after.cards}
+    assert not in_doing & {c.id for c in (await backend.my_work()).cards}
+    assert doing.id not in (await backend.my_work()).lists
+
+
+async def test_move_a_card_to_another_board() -> None:
+    backend = DemoBackend()
+    product = await backend.board_snapshot("b-product")
+    home = await backend.board_snapshot("b-home")
+    card = next(c for c in product.cards if {lb.id for lb in c.labels} == {"bug", "blocked"})
+    to_do = next(lst for lst in home.lists if lst.name == "To do")
+    first = min(c.pos for c in home.cards if c.list_id == to_do.id)
+    moved = await backend.move_card_to_board(card, "b-home", to_do.id)
+    assert (moved.board_id, moved.list_id) == ("b-home", to_do.id) and moved.pos < first
+    assert card.id not in {c.id for c in (await backend.board_snapshot("b-product")).cards}
+    assert moved in (await backend.board_snapshot("b-home")).cards
+    assert {lb.id for lb in moved.labels} == {"bug", "blocked"}  # Home has the same labels
+    arabic = await backend.board_snapshot("b-arabic")
+    again = await backend.move_card_to_board(moved, "b-arabic", arabic.lists[0].id)
+    assert {lb.id for lb in again.labels} == {"blocked"}  # the Arabic board's "bug" label has another id
+    with pytest.raises(BackendError):
+        await backend.move_card_to_board(again, "b-home", arabic.lists[0].id)
+
+
+async def test_copy_a_card_with_its_checklists_and_attachments() -> None:
+    backend = DemoBackend()
+    snapshot = await backend.board_snapshot("b-product")
+    card = next(c for c in snapshot.cards if c.name == "Move cards between lists")
+    checklists, attachments = await backend.checklists(card.id), await backend.attachments(card.id)
+    assert checklists and attachments and (await backend.comments(card.id))
+    copy = await backend.copy_card(card, card.list_id, "Copy of it", "bottom")
+    assert copy.id != card.id and copy.url != card.url and copy.name == "Copy of it"
+    assert (copy.desc, copy.labels, copy.member_ids, copy.due) == (card.desc, card.labels, card.member_ids, card.due)
+    assert copy.pos > card.pos
+    assert await backend.comments(copy.id) == [] and copy.comment_count == 0
+    new_checklists = await backend.checklists(copy.id)
+    assert [c.name for c in new_checklists] == [c.name for c in checklists]
+    old_ids = {c.id for c in checklists} | {i.id for c in checklists for i in c.items}
+    assert not old_ids & ({c.id for c in new_checklists} | {i.id for c in new_checklists for i in c.items})
+    assert copy.checklist == card.checklist
+    new_attachments = await backend.attachments(copy.id)
+    assert [a.name for a in new_attachments] == [a.name for a in attachments] and copy.attachment_count == len(
+        attachments)
+    assert not {a.id for a in attachments} & {a.id for a in new_attachments}
+    assert all(copy.id in a.url for a in new_attachments if a.is_upload)
+    assert await backend.checklists(card.id) == checklists and len(await backend.comments(card.id)) == 3  # untouched
+    other = next(lst for lst in snapshot.lists if lst.name == "Done")
+    assert (await backend.copy_card(card, other.id, "On another list")).list_id == other.id
+
+
+async def test_create_close_and_star_a_board() -> None:
+    backend = DemoBackend()
+    board = await backend.create_board("Garden plans")
+    assert board.url.startswith("https://trello.example/b/") and board.url.endswith("/garden-plans")
+    snapshot = await backend.board_snapshot(board.id)
+    assert [lst.name for lst in snapshot.lists] == ["To Do", "Doing", "Done"]
+    assert len(snapshot.labels) == 6 and all(not lb.name for lb in snapshot.labels) and not snapshot.cards
+    assert board.id in [b.id for b in await backend.boards()]
+    await backend.close_board(board.id)
+    assert board.id not in [b.id for b in await backend.boards()]
+    assert board.id not in (await backend.my_work()).boards
+    with pytest.raises(BackendError):
+        await backend.board_snapshot(board.id)
+
+    boards = await backend.boards()
+    assert [b.name for b in boards][0] == "Product roadmap"
+    home = next(b for b in boards if b.name == "Home")
+    assert (await backend.set_starred(home, True)).starred
+    assert [b.name for b in await backend.boards()][:2] == ["Home", "Product roadmap"]
+    await backend.set_starred(home, False)
+    assert [b.name for b in await backend.boards()][0] == "Product roadmap"

@@ -2498,7 +2498,7 @@ async def test_preview_scrolls_with_vim_keys(app, backend) -> None:
 
 
 async def test_help_lists_picker_keys_in_views_but_not_in_a_preview(app, backend) -> None:
-    async with app.run_test(size=(120, 100)) as pilot:
+    async with app.run_test(size=(120, 115)) as pilot:  # tall enough for the whole help
         await pilot.pause()
         await pilot.press("question_mark")
         await settle(pilot)

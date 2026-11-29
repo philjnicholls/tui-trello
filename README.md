@@ -17,6 +17,8 @@ or reaching for the mouse.
   **notifications**, switched with `1` to `4`.
 - Vim-style keys everywhere (`j` `k` `gg` `G` `ctrl+d`), a `:` command line, a command palette, and a `?` help that
   shows the keys for the view you are in. Every key can be changed in `config.toml`.
+- Create, rename, reorder and archive lists; make and close boards, and star them; move a card to another board, or
+  copy it (without its comments).
 - Create, rename, move, reorder, archive, restore and delete cards; due and start dates (typed as `fri`, `+2w` or
   `3 dec 17:00`) and marking the due date complete; edit descriptions; comment, reply, react, edit and delete
   comments; labels, members (join, leave, add, remove), watching, checklists and attachments.
@@ -255,10 +257,14 @@ can be changed: see [Changing keys](#changing-keys).
 | `:`                    | command line: type a command's name (`card.rename`, or just `rename`), enter runs  |
 |                        | it, tab completes; some commands have no key and are only here                     |
 | `ctrl+p`               | command palette: jump to any board or card (`:commands` too)                       |
-| `b`                    | pick a board                                                                       |
+| `b`                    | pick a board; type a new name to make one                                          |
+| `ctrl+s` `alt+c`       | in the board picker: star or unstar the highlighted board, close it (asks first)   |
 | `n`                    | new card on the list (triage, my work: pick the list first); the first line is its |
 |                        | name, the lines after it its description                                           |
-| `m` `c` `o`            | move, comment (enter sends, alt+enter new line, `@` mentions), open in the browser |
+| `m` `c` `o`            | move (to another list; the last row picks another board), comment (enter sends,    |
+|                        | alt+enter new line, `@` mentions), open in the browser                             |
+| `P`                    | copy the card, without its comments, to a list or another board;                   |
+|                        | then name the copy                                                                 |
 | `e`                    | edit the description (enter new line, ctrl+s saves)                                |
 | `t`                    | labels: enter puts one on or takes it off; type a new name to create one           |
 | `M` `J` `w`            | members: enter puts a board member on the card or takes them off; join or leave    |
@@ -277,6 +283,10 @@ can be changed: see [Changing keys](#changing-keys).
 | `S`                    | dates: set, change or clear the due and start dates; mark the due date complete    |
 | `[` `]` `{` `}`        | move the card up or down its list by one place, or to the top or bottom            |
 | `U`                    | browser, triage: archived cards of the open board; enter restores one              |
+| `H`                    | browser, triage: menu for the list (the highlighted one; in triage, the            |
+|                        | card's): new list after it, rename, archive (asks first), move to the start or     |
+|                        | end                                                                                |
+| `<` `>`                | browser, triage: move the list one place towards the start, the end of the board   |
 | `A` `D`                | archive the card, delete it for good; both ask first (`y` confirms, not enter)     |
 | `y` `Y`                | copy the link to the card, to one of its comments                                  |
 | `L`                    | follow a link on the card: Trello cards, comments, boards and attachments open     |
@@ -340,93 +350,104 @@ commented lines: remove the `#` and put a key between the quotes (an empty `""` 
 Every id, with its default key:
 
 <!-- keys-table -->
-| id                            | default                | what it does                                      |
-| ----------------------------- | ---------------------- | ------------------------------------------------- |
-| `app.browser`                 | `1`                    | Go to the browser view                            |
-| `app.triage`                  | `2`                    | Go to the triage view                             |
-| `app.mywork`                  | `3`                    | Go to my work                                     |
-| `app.notifications`           | `4`                    | Go to notifications                               |
-| `app.boards`                  | `b`                    | Pick a board                                      |
-| `app.refresh`                 | `r`                    | Reload from Trello                                |
-| `app.done_items`              | `X`                    | Show or hide ticked checklist items               |
-| `app.down`                    | `j, down`              | Move down (any list, table or pane)               |
-| `app.up`                      | `k, up`                | Move up                                           |
-| `app.bottom`                  | `G, end`               | Jump to the last row                              |
-| `app.top`                     | `home`                 | Jump to the first row                             |
-| `app.half_down`               | `ctrl+d, pagedown`     | Half a page down                                  |
-| `app.half_up`                 | `ctrl+u, pageup`       | Half a page up                                    |
-| `app.command_line`            | `:`                    | Command line: run any command by name             |
-| `app.commands`                | `ctrl+p`               | Command palette: jump to a board or card          |
-| `app.help`                    | `?`                    | Show or close the key help                        |
-| `app.news`                    | `N`                    | Show or close the news about tui-trello           |
-| `app.search`                  | `/`                    | Search every board on Trello                      |
-| `app.quit`                    | `q`                    | Quit                                              |
-| `chord.top`                   | `g g`                  | Jump to the first row                             |
-| `chord.next_view`             | `g t`                  | Go to the next view                               |
-| `chord.previous_view`         | `g T`                  | Go to the previous view                           |
-| `card.move`                   | `m`                    | Move the card to another list                     |
-| `card.comment`                | `c`                    | Write a comment                                   |
-| `card.description`            | `e`                    | Edit the description                              |
-| `card.labels`                 | `t`                    | Put labels on the card or take them off           |
-| `card.checklist`              | `x`                    | Tick checklist items, add items                   |
-| `card.members`                | `M`                    | Put board members on the card or take them off    |
-| `card.join`                   | `J`                    | Join the card, or leave it                        |
-| `card.watch`                  | `w`                    | Watch the card, or stop watching it               |
-| `card.rename`                 | `T`                    | Rename the card                                   |
-| `card.dates`                  | `S`                    | Set, change or clear the due and start dates      |
-| `card.due_complete`           | `none`                 | Mark the due date complete, or not                |
-| `card.move_up`                | `[`                    | Move the card up its list                         |
-| `card.move_down`              | `]`                    | Move the card down its list                       |
-| `card.move_top`               | `{`                    | Move the card to the top of its list              |
-| `card.move_bottom`            | `}`                    | Move the card to the bottom of its list           |
-| `card.attachments`            | `a`                    | Attachments: open, add                            |
-| `card.reply`                  | `C`                    | Reply to a comment                                |
-| `card.react`                  | `R`                    | React to a comment                                |
-| `card.copy_link`              | `y`                    | Copy the card's link                              |
-| `card.copy_comment_link`      | `Y`                    | Copy the link to a comment                        |
-| `card.open`                   | `o`                    | Open the card in the web browser                  |
-| `card.follow_link`            | `L`                    | Follow a link on the card                         |
-| `card.archive`                | `A`                    | Archive the card (asks first)                     |
-| `card.delete`                 | `D`                    | Delete the card for good (asks first)             |
-| `card.edit_comment`           | `E`                    | Edit one of your comments                         |
-| `card.delete_comment`         | `d`                    | Delete one of your comments (asks first)          |
-| `list.filter`                 | `f`                    | Filter the cards on screen                        |
-| `list.clear_filter`           | `esc`                  | Clear the filter                                  |
-| `list.new_card`               | `n`                    | Make a new card                                   |
-| `list.open`                   | `l, right`             | Open the card                                     |
-| `board.copy_link`             | `B`                    | Copy the board's link                             |
-| `board.archived`              | `U`                    | Archived cards: browse and restore                |
-| `browser.in`                  | `l, right`             | Into the cards; open a card                       |
-| `browser.out`                 | `h, left`              | Back to the lists                                 |
-| `triage.sort`                 | `s`                    | Cycle the sort                                    |
-| `mywork.preview`              | `p`                    | Show or hide the preview                          |
-| `card_screen.back`            | `esc, q, h, left`      | Close the card                                    |
-| `notifications.mark_read`     | `d`                    | Mark the notification read                        |
-| `notifications.mark_all_read` | `D`                    | Mark every notification read                      |
-| `notifications.toggle_read`   | `u`                    | Hide or show the ones you've read                 |
-| `help.close`                  | `esc, q`               | Close the key help                                |
-| `help.all`                    | `a`                    | Every key, or just this view's                    |
-| `news.close`                  | `esc, q`               | Close the news                                    |
-| `preview.close`               | `esc, q`               | Close the link preview                            |
-| `preview.follow`              | `enter`                | Follow the link                                   |
-| `popup.open_in_browser`       | `ctrl+o`               | Open the link in the web browser                  |
-| `popup.copy_link`             | `ctrl+y`               | Copy the link                                     |
-| `popup.preview`               | `alt+p`                | Preview the highlighted link or result            |
-| `picker.close`                | `esc`                  | Close the popup                                   |
-| `picker.down`                 | `ctrl+j, down, ctrl+n` | Next row                                          |
-| `picker.up`                   | `ctrl+k, up, ctrl+p`   | Previous row                                      |
-| `command_line.complete`       | `tab`                  | Complete the command name                         |
-| `attachments.save`            | `ctrl+s`               | Say how to save the file (open it in the browser) |
-| `editor.cancel`               | `esc`                  | Close the editor (a draft is kept)                |
-| `editor.enter`                | `enter`                | Send (a new line in a description)                |
-| `editor.save`                 | `ctrl+s`               | Save                                              |
-| `editor.mention`              | `tab`                  | Pick the @mention                                 |
-| `editor.mention_down`         | `down`                 | Next @mention                                     |
-| `editor.mention_up`           | `up`                   | Previous @mention                                 |
-| `editor.newline`              | `alt+enter, ctrl+j`    | Start a new line                                  |
-| `editor.attach`               | `ctrl+o`               | Attach a file                                     |
-| `confirm.yes`                 | `y`                    | Confirm                                           |
-| `confirm.no`                  | `n, esc`               | Cancel                                            |
+| id                            | default                | what it does                                        |
+| ----------------------------- | ---------------------- | --------------------------------------------------- |
+| `app.browser`                 | `1`                    | Go to the browser view                              |
+| `app.triage`                  | `2`                    | Go to the triage view                               |
+| `app.mywork`                  | `3`                    | Go to my work                                       |
+| `app.notifications`           | `4`                    | Go to notifications                                 |
+| `app.boards`                  | `b`                    | Pick a board                                        |
+| `app.refresh`                 | `r`                    | Reload from Trello                                  |
+| `app.done_items`              | `X`                    | Show or hide ticked checklist items                 |
+| `app.down`                    | `j, down`              | Move down (any list, table or pane)                 |
+| `app.up`                      | `k, up`                | Move up                                             |
+| `app.bottom`                  | `G, end`               | Jump to the last row                                |
+| `app.top`                     | `home`                 | Jump to the first row                               |
+| `app.half_down`               | `ctrl+d, pagedown`     | Half a page down                                    |
+| `app.half_up`                 | `ctrl+u, pageup`       | Half a page up                                      |
+| `app.command_line`            | `:`                    | Command line: run any command by name               |
+| `app.commands`                | `ctrl+p`               | Command palette: jump to a board or card            |
+| `app.help`                    | `?`                    | Show or close the key help                          |
+| `app.news`                    | `N`                    | Show or close the news about tui-trello             |
+| `app.search`                  | `/`                    | Search every board on Trello                        |
+| `app.quit`                    | `q`                    | Quit                                                |
+| `chord.top`                   | `g g`                  | Jump to the first row                               |
+| `chord.next_view`             | `g t`                  | Go to the next view                                 |
+| `chord.previous_view`         | `g T`                  | Go to the previous view                             |
+| `card.move`                   | `m`                    | Move the card to another list or board              |
+| `card.comment`                | `c`                    | Write a comment                                     |
+| `card.description`            | `e`                    | Edit the description                                |
+| `card.labels`                 | `t`                    | Put labels on the card or take them off             |
+| `card.checklist`              | `x`                    | Tick checklist items, add items                     |
+| `card.members`                | `M`                    | Put board members on the card or take them off      |
+| `card.join`                   | `J`                    | Join the card, or leave it                          |
+| `card.watch`                  | `w`                    | Watch the card, or stop watching it                 |
+| `card.rename`                 | `T`                    | Rename the card                                     |
+| `card.copy`                   | `P`                    | Copy the card (not its comments) to a list or board |
+| `card.dates`                  | `S`                    | Set, change or clear the due and start dates        |
+| `card.due_complete`           | `none`                 | Mark the due date complete, or not                  |
+| `card.move_up`                | `[`                    | Move the card up its list                           |
+| `card.move_down`              | `]`                    | Move the card down its list                         |
+| `card.move_top`               | `{`                    | Move the card to the top of its list                |
+| `card.move_bottom`            | `}`                    | Move the card to the bottom of its list             |
+| `card.attachments`            | `a`                    | Attachments: open, add                              |
+| `card.reply`                  | `C`                    | Reply to a comment                                  |
+| `card.react`                  | `R`                    | React to a comment                                  |
+| `card.copy_link`              | `y`                    | Copy the card's link                                |
+| `card.copy_comment_link`      | `Y`                    | Copy the link to a comment                          |
+| `card.open`                   | `o`                    | Open the card in the web browser                    |
+| `card.follow_link`            | `L`                    | Follow a link on the card                           |
+| `card.archive`                | `A`                    | Archive the card (asks first)                       |
+| `card.delete`                 | `D`                    | Delete the card for good (asks first)               |
+| `card.edit_comment`           | `E`                    | Edit one of your comments                           |
+| `card.delete_comment`         | `d`                    | Delete one of your comments (asks first)            |
+| `list.filter`                 | `f`                    | Filter the cards on screen                          |
+| `list.clear_filter`           | `esc`                  | Clear the filter                                    |
+| `list.new_card`               | `n`                    | Make a new card                                     |
+| `list.open`                   | `l, right`             | Open the card                                       |
+| `board.copy_link`             | `B`                    | Copy the board's link                               |
+| `board.archived`              | `U`                    | Archived cards: browse and restore                  |
+| `board.list_actions`          | `H`                    | Menu for the list: new, rename, archive, move       |
+| `board.list_up`               | `<`                    | Move the list towards the start of the board        |
+| `board.list_down`             | `>`                    | Move the list towards the end of the board          |
+| `board.new_list`              | `none`                 | Make a list after this one                          |
+| `board.rename_list`           | `none`                 | Rename the list                                     |
+| `board.archive_list`          | `none`                 | Archive the list and its cards (asks first)         |
+| `board.list_first`            | `none`                 | Move the list to the start of the board             |
+| `board.list_last`             | `none`                 | Move the list to the end of the board               |
+| `boards.star`                 | `ctrl+s`               | Star the board, or unstar it                        |
+| `boards.close`                | `alt+c`                | Close the board (asks first)                        |
+| `browser.in`                  | `l, right`             | Into the cards; open a card                         |
+| `browser.out`                 | `h, left`              | Back to the lists                                   |
+| `triage.sort`                 | `s`                    | Cycle the sort                                      |
+| `mywork.preview`              | `p`                    | Show or hide the preview                            |
+| `card_screen.back`            | `esc, q, h, left`      | Close the card                                      |
+| `notifications.mark_read`     | `d`                    | Mark the notification read                          |
+| `notifications.mark_all_read` | `D`                    | Mark every notification read                        |
+| `notifications.toggle_read`   | `u`                    | Hide or show the ones you've read                   |
+| `help.close`                  | `esc, q`               | Close the key help                                  |
+| `help.all`                    | `a`                    | Every key, or just this view's                      |
+| `news.close`                  | `esc, q`               | Close the news                                      |
+| `preview.close`               | `esc, q`               | Close the link preview                              |
+| `preview.follow`              | `enter`                | Follow the link                                     |
+| `popup.open_in_browser`       | `ctrl+o`               | Open the link in the web browser                    |
+| `popup.copy_link`             | `ctrl+y`               | Copy the link                                       |
+| `popup.preview`               | `alt+p`                | Preview the highlighted link or result              |
+| `picker.close`                | `esc`                  | Close the popup                                     |
+| `picker.down`                 | `ctrl+j, down, ctrl+n` | Next row                                            |
+| `picker.up`                   | `ctrl+k, up, ctrl+p`   | Previous row                                        |
+| `command_line.complete`       | `tab`                  | Complete the command name                           |
+| `attachments.save`            | `ctrl+s`               | Say how to save the file (open it in the browser)   |
+| `editor.cancel`               | `esc`                  | Close the editor (a draft is kept)                  |
+| `editor.enter`                | `enter`                | Send (a new line in a description)                  |
+| `editor.save`                 | `ctrl+s`               | Save                                                |
+| `editor.mention`              | `tab`                  | Pick the @mention                                   |
+| `editor.mention_down`         | `down`                 | Next @mention                                       |
+| `editor.mention_up`           | `up`                   | Previous @mention                                   |
+| `editor.newline`              | `alt+enter, ctrl+j`    | Start a new line                                    |
+| `editor.attach`               | `ctrl+o`               | Attach a file                                       |
+| `confirm.yes`                 | `y`                    | Confirm                                             |
+| `confirm.no`                  | `n, esc`               | Cancel                                              |
 <!-- /keys-table -->
 
 ## News

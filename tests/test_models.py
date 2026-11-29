@@ -104,3 +104,40 @@ def test_card_from_api_reads_the_start_date() -> None:
     assert Card.from_api(data).start == datetime(2026, 11, 18, 9, tzinfo=UTC)
     del data["start"]
     assert Card.from_api(data).start is None
+
+
+def test_sort_boards_puts_starred_first_then_by_name() -> None:
+    from tui_trello.models import Board, sort_boards
+
+    boards = [Board("b1", "beta"), Board("b2", "Zed", starred=True), Board("b3", "Alpha")]
+    assert [b.id for b in sort_boards(boards)] == ["b2", "b3", "b1"]
+
+
+def test_board_snapshot_lists_stay_in_order() -> None:
+    from tui_trello.models import Board, BoardSnapshot, CardList
+
+    snapshot = BoardSnapshot(Board("b1", "B"), [CardList("l1", "One", "b1", 1), CardList("l3", "Three", "b1", 3)], [])
+    snapshot.add_list(CardList("l2", "Two", "b1", 2))
+    assert [lst.id for lst in snapshot.lists] == ["l1", "l2", "l3"]
+    snapshot.replace_list(CardList("l1", "One, last", "b1", 9))
+    assert [(lst.id, lst.name) for lst in snapshot.lists] == [("l2", "Two"), ("l3", "Three"), ("l1", "One, last")]
+
+
+def test_remove_list_drops_its_cards() -> None:
+    from tui_trello.models import Board, BoardSnapshot, CardList
+
+    snapshot = BoardSnapshot(Board("b1", "B"), [CardList("l1", "One", "b1", 1), CardList("l2", "Two", "b1", 2)],
+                             [Card("c1", "A", "l1", "b1"), Card("c2", "B", "l2", "b1")])
+    snapshot.remove_list("l1")
+    assert [lst.id for lst in snapshot.lists] == ["l2"] and [c.id for c in snapshot.cards] == ["c2"]
+
+
+def test_work_snapshot_remove_board() -> None:
+    from tui_trello.models import Board, CardList, Member, WorkSnapshot
+
+    work = WorkSnapshot(Member("m1", "Ada Lovelace", "ada"),
+                        [Card("c1", "A", "l1", "b1"), Card("c2", "B", "l2", "b2")],
+                        {"b1": Board("b1", "One"), "b2": Board("b2", "Two")},
+                        {"l1": CardList("l1", "To do", "b1"), "l2": CardList("l2", "To do", "b2")})
+    work.remove_board("b1")
+    assert list(work.boards) == ["b2"] and list(work.lists) == ["l2"] and [c.id for c in work.cards] == ["c2"]

@@ -27,6 +27,8 @@ from tui_trello.models import (
     Notification,
     Reaction,
     WorkSnapshot,
+    checklist_badge,
+    sort_boards,
 )
 
 
@@ -190,6 +192,11 @@ NOTIFICATIONS = [
 ]
 
 
+# What a board made in the demo starts with, as Trello's own new boards have lists and colour labels.
+NEW_BOARD_LISTS = ["To Do", "Doing", "Done"]
+NEW_BOARD_COLOURS = ["green", "yellow", "orange", "red", "purple", "blue"]
+
+
 class DemoBackend:
     def __init__(self) -> None:
         self.link_hosts = links.TRELLO_HOSTS | {"trello.example"}  # where the demo's links point; never a real host
@@ -199,6 +206,8 @@ class DemoBackend:
         self._checklists: dict[str, list[Checklist]] = {}
         self._attachments: dict[str, list[Attachment]] = {}
         self._archived: dict[str, list[Card]] = {}  # archived cards, by board id
+        self._closed_lists: dict[str, list[CardList]] = {}  # archived lists, by board id; their cards stay put
+        self._closed_boards: dict[str, BoardSnapshot] = {}
         base = today_at_nine()
         for board_id, name, slug, starred, layout in [
             ("b-product", "Product roadmap", "product-roadmap", True, PRODUCT_BOARD),
@@ -337,8 +346,32 @@ class DemoBackend:
                 return snapshot, card
         raise BackendError(f"No card {card_id}")
 
+    def _find_list(self, list_id: str) -> tuple[BoardSnapshot, CardList]:
+        for snapshot in self._boards.values():
+            if found := next((lst for lst in snapshot.lists if lst.id == list_id), None):
+                return snapshot, found
+        raise BackendError(f"No list {list_id}")
+
+    @staticmethod
+    def _position(siblings: list[float], pos: str) -> float:
+        """The number for `pos` ("top", "bottom" or a number as text) among objects at `siblings`."""
+        if pos == "top":
+            return min(siblings, default=0) - 1
+        if pos == "bottom":
+            return max(siblings, default=0) + 1
+        try:
+            return float(pos)
+        except ValueError:
+            raise BackendError(f"Not a position: {pos}") from None
+
+    @staticmethod
+    def _open_cards(snapshot: BoardSnapshot) -> list[Card]:
+        """The board's cards, without those in archived lists, as Trello's board hides them."""
+        open_lists = {lst.id for lst in snapshot.lists}
+        return [c for c in snapshot.cards if c.list_id in open_lists]
+
     async def boards(self) -> list[Board]:
-        return [s.board for s in self._boards.values()]
+        return sort_boards(s.board for s in self._boards.values())
 
     async def board_snapshot(self, board_id: str) -> BoardSnapshot:
         try:
@@ -346,13 +379,14 @@ class DemoBackend:
         except KeyError:
             raise BackendError(f"No board {board_id}") from None
         # Hand out a copy, as a real backend would.
-        return BoardSnapshot(snapshot.board, list(snapshot.lists), list(snapshot.cards), dict(snapshot.members),
-                             list(snapshot.labels))
+        return BoardSnapshot(snapshot.board, list(snapshot.lists), self._open_cards(snapshot),
+                             dict(snapshot.members), list(snapshot.labels))
 
     def _cards(self) -> list[tuple[BoardSnapshot, Card]]:
         """Every card with its board's snapshot: the open ones, then the archived ones."""
         return [(s, c) for s in self._boards.values() for c in s.cards] + [
-            (self._boards[board_id], c) for board_id, cards in self._archived.items() for c in cards]
+            (self._boards[board_id], c) for board_id, cards in self._archived.items() if board_id in self._boards
+            for c in cards]
 
     async def card(self, card_id: str) -> Card:
         for _, card in self._cards():
@@ -377,7 +411,7 @@ class DemoBackend:
         me = MEMBERS[ME]
         return WorkSnapshot(
             me=me,
-            cards=[c for s in self._boards.values() for c in s.cards if me.id in c.member_ids],
+            cards=[c for s in self._boards.values() for c in self._open_cards(s) if me.id in c.member_ids],
             boards={board_id: s.board for board_id, s in self._boards.items()},
             lists={lst.id: lst for s in self._boards.values() for lst in s.lists},
         )
@@ -388,18 +422,48 @@ class DemoBackend:
     async def move_card(self, card: Card, list_id: str, pos: str = "top") -> Card:
         snapshot, current = self._find(card.id)
         siblings = [c.pos for c in snapshot.cards if c.list_id == list_id and c.id != card.id]
-        if pos == "top":
-            new_pos = min(siblings, default=0) - 1
-        elif pos == "bottom":
-            new_pos = max(siblings, default=0) + 1
-        else:
-            try:
-                new_pos = float(pos)
-            except ValueError:
-                raise BackendError(f"Not a position: {pos}") from None
-        moved = current.with_list(list_id, new_pos)
+        moved = current.with_list(list_id, self._position(siblings, pos))
         snapshot.replace_card(moved)
         return moved
+
+    async def move_card_to_board(self, card: Card, board_id: str, list_id: str, pos: str = "top") -> Card:
+        source, current = self._find(card.id)
+        target, _ = self._find_list(list_id)
+        if target.board.id != board_id:
+            raise BackendError(f"List {list_id} isn't on board {board_id}")
+        siblings = [c.pos for c in target.cards if c.list_id == list_id and c.id != card.id]
+        label_ids = {lb.id for lb in target.labels}
+        moved = replace(current.with_list(list_id, self._position(siblings, pos)), board_id=board_id,
+                        labels=tuple(lb for lb in current.labels if lb.id in label_ids),
+                        member_ids=tuple(m for m in current.member_ids if m in target.members))
+        source.remove_card(card.id)
+        target.add_card(moved)
+        return moved
+
+    async def copy_card(self, card: Card, list_id: str, name: str, pos: str = "top") -> Card:
+        _, current = self._find(card.id)
+        target, _ = self._find_list(list_id)
+        siblings = [c.pos for c in target.cards if c.list_id == list_id]
+        copy_id = next(self._ids)
+        label_ids = {lb.id for lb in target.labels}
+        checklists = [replace(c, id=next(self._ids), items=tuple(replace(i, id=next(self._ids)) for i in c.items))
+                      for c in self._checklists.get(card.id, [])]
+        attachments = []
+        for a in self._attachments.get(card.id, []):
+            attachment_id = next(self._ids)
+            url = (f"https://trello.example/1/cards/{copy_id}/attachments/{attachment_id}/download/{a.name}"
+                   if a.is_upload else a.url)
+            attachments.append(replace(a, id=attachment_id, url=url))
+        copy = replace(
+            current, id=copy_id, name=name, list_id=list_id, board_id=target.board.id,
+            pos=self._position(siblings, pos), url=f"https://trello.example/c/{copy_id}",
+            labels=tuple(lb for lb in current.labels if lb.id in label_ids),
+            member_ids=tuple(m for m in current.member_ids if m in target.members), subscribed=False,
+            last_activity=datetime.now(UTC), comment_count=0, checklist=checklist_badge(checklists),
+            attachment_count=len(attachments))
+        target.add_card(copy)
+        self._comments[copy_id], self._checklists[copy_id], self._attachments[copy_id] = [], checklists, attachments
+        return copy
 
     async def create_card(self, list_id: str, name: str, desc: str = "", *, pos: str = "bottom") -> Card:
         snapshot = next((s for s in self._boards.values() if any(lst.id == list_id for lst in s.lists)), None)
@@ -413,6 +477,61 @@ class DemoBackend:
         snapshot.cards.append(card)
         self._comments[card_id], self._checklists[card_id], self._attachments[card_id] = [], [], []
         return card
+
+    async def lists(self, board_id: str) -> list[CardList]:
+        try:
+            return list(self._boards[board_id].lists)
+        except KeyError:
+            raise BackendError(f"No board {board_id}") from None
+
+    async def create_list(self, board_id: str, name: str, pos: str = "bottom") -> CardList:
+        snapshot = self._boards.get(board_id)
+        if not snapshot:
+            raise BackendError(f"No board {board_id}")
+        card_list = CardList(next(self._ids), name, board_id, self._position([lst.pos for lst in snapshot.lists], pos))
+        snapshot.add_list(card_list)
+        return card_list
+
+    async def rename_list(self, card_list: CardList, name: str) -> CardList:
+        snapshot, current = self._find_list(card_list.id)
+        renamed = replace(current, name=name)
+        snapshot.replace_list(renamed)
+        return renamed
+
+    async def archive_list(self, card_list: CardList) -> CardList:
+        snapshot, current = self._find_list(card_list.id)
+        snapshot.lists = [lst for lst in snapshot.lists if lst.id != current.id]  # its cards stay, hidden
+        self._closed_lists.setdefault(snapshot.board.id, []).append(current)
+        return current
+
+    async def move_list(self, card_list: CardList, pos: str) -> CardList:
+        snapshot, current = self._find_list(card_list.id)
+        moved = replace(current, pos=self._position([lst.pos for lst in snapshot.lists if lst.id != current.id], pos))
+        snapshot.replace_list(moved)
+        return moved
+
+    async def create_board(self, name: str) -> Board:
+        board_id = next(self._ids)
+        slug = "-".join(name.lower().split())
+        board = Board(board_id, name, f"https://trello.example/b/{board_id}/{slug}")
+        lists = [CardList(next(self._ids), list_name, board_id, n) for n, list_name in enumerate(NEW_BOARD_LISTS)]
+        labels = [Label(next(self._ids), "", color) for color in NEW_BOARD_COLOURS]
+        self._boards[board_id] = BoardSnapshot(board, lists, [], {ME: MEMBERS[ME]}, labels)
+        return board
+
+    async def close_board(self, board_id: str) -> None:
+        try:
+            self._closed_boards[board_id] = self._boards.pop(board_id)
+        except KeyError:
+            raise BackendError(f"No board {board_id}") from None
+
+    async def set_starred(self, board: Board, starred: bool) -> Board:
+        try:
+            snapshot = self._boards[board.id]
+        except KeyError:
+            raise BackendError(f"No board {board.id}") from None
+        snapshot.board = replace(snapshot.board, starred=starred)
+        return snapshot.board
 
     async def archive_card(self, card: Card) -> Card:
         snapshot, current = self._find(card.id)

@@ -46,8 +46,9 @@ src/tui_trello/
       bell.py         the top-bar unread-notification count (a red 🔔)
       news_badge.py   the top-bar count of unseen news (✦ 1 news (N))
     screens/
-      base.py         CardActionsScreen (m, c, e, t, x, a, R, y, Y, o, L, A, D, E, d, T, S, [ ] { }),
-                      ListScreen (f filter, n new card), BoardScreen (redraws on board_changed; U archived)
+      base.py         CardActionsScreen (m, c, e, t, x, a, R, y, Y, o, L, A, D, E, d, T, S, P, [ ] { }),
+                      ListScreen (f filter, n new card), BoardScreen (redraws on board_changed; U archived;
+                      H list menu, < > move the list)
       command_line.py CommandLineScreen: the `:` line; its commands are the key ids (keymap.commands_for)
       search.py       the `/` popup: Trello's search across every board, archived cards too
       browser.py      Miller columns: lists | cards | preview
@@ -114,6 +115,14 @@ CHANGELOG.md, docs/releasing.md   what each release changed, and how to make one
   `pos` (or `top`/`bottom`) computed by `store.new_position`, under `_card_turn` so quick presses queue.
   `Store.restore_card` mirrors `create_card`'s made-meanwhile rule, so a reload that started earlier doesn't drop the
   restored card.
+- **Lists, boards, moving and copying**: list actions act on `BoardScreen.current_list()` (the browser's highlighted
+  list, triage's highlighted card's), reorder through `store.new_position` under `_card_turn` (list and card ids never
+  share a lock), and a new list goes after it by `store.position_after`. `m` and `P` end in an *Another board…* row
+  (`Store.move_card_to_board`, `copy_card`); a copy asks Trello for `COPY_KEEPS`, everything but comments. Closing
+  the open board sets `Store.snapshot` to None and publishes `board_changed(None)`: every subscriber must cope, and
+  the browser and triage empty themselves. Starring a board is Trello's separate "board star" object, so
+  `TrelloBackend.set_starred` looks the star up in `/members/me/boardStars` before it POSTs or DELETEs. The board
+  picker is `BoardPickerScreen` (`ctrl+s` stars, `alt+c` closes, a new name makes a board).
 - **Notifications**: `TrelloApp.check_notifications` runs at start-up, every `[notifications] interval` seconds and
   on `r`. `Store.load_notifications` returns the unread ones it hadn't seen (none on the first load, so the backlog
   isn't announced), and `TrelloApp.announce` toasts them and raises a desktop notification through `ui/desktop.py`.

@@ -1,5 +1,5 @@
-from tui_trello.models import Card
-from tui_trello.store import new_position
+from tui_trello.models import Card, CardList
+from tui_trello.store import new_position, position_after
 
 
 def cards(*positions: float) -> list[Card]:
@@ -42,3 +42,24 @@ def test_up_and_down_land_beside_the_visible_card_not_at_the_end() -> None:
     assert new_position(row, "c1", "up", shown) is None
     assert new_position(row, "c1", "top", shown) == "top"  # the whole list's top
     assert new_position(row, "c0", "top", shown) is None
+
+
+def lists(*positions: float) -> list[CardList]:
+    return [CardList(f"l{n}", f"List {n}", "b1", pos) for n, pos in enumerate(positions)]
+
+
+def test_new_position_moves_lists_as_it_does_cards() -> None:
+    row = lists(10, 20, 40)
+    assert new_position(row, "l2", "up") == "15.0"
+    assert new_position(row, "l0", "down") == "30.0"
+    assert new_position(row, "l1", "top") == "top" and new_position(row, "l0", "top") is None
+    assert new_position(row, "l1", "bottom") == "bottom" and new_position(row, "l2", "bottom") is None
+
+
+def test_position_after_is_the_midpoint_else_the_bottom() -> None:
+    row = lists(10, 20, 40)
+    assert position_after(row, "l0") == "15.0"
+    assert position_after(row, "l1") == "30.0"
+    assert position_after(row, "l2") == "bottom"  # the last
+    assert position_after(row, None) == "bottom" and position_after([], None) == "bottom"
+    assert position_after(row, "gone") == "bottom"

@@ -32,9 +32,9 @@ from textual.widgets import Input
 from tui_trello import quote, when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
-from tui_trello.models import REACTIONS, BoardSnapshot, Card, CardList, Comment
+from tui_trello.models import REACTIONS, Board, BoardSnapshot, Card, CardList, Comment
 from tui_trello.query import CardQuery
-from tui_trello.store import NewCardDraft
+from tui_trello.store import NewCardDraft, position_after
 from tui_trello.ui import clipboard, keymap, markdown
 from tui_trello.ui.bidi import cut
 from tui_trello.ui.screens.picker import (
@@ -62,6 +62,9 @@ class TopBar(Horizontal):
     """
 
 
+# The last row of the move and copy pickers, which goes on to ask for another board and its list.
+ANOTHER_BOARD = CardList("", "Another board…", "")
+
 COMMENT_LABEL = 60  # terminal cells of a comment, or of a part of one, shown (and matched) in a picker
 FILTER_HELP = "words  #label  @member  list:name  !overdue  !due    enter: apply   {list.clear_filter}: clear"
 
@@ -77,6 +80,7 @@ class CardActionsScreen(Screen):
         Binding("J", "join", "Join/leave", show=False, id="card.join"),
         Binding("w", "watch", "Watch", show=False, id="card.watch"),
         Binding("T", "rename", "Rename", show=False, id="card.rename"),
+        Binding("P", "copy_card", "Copy", show=False, id="card.copy"),
         Binding("S", "dates", "Dates", show=False, id="card.dates"),
         Binding(keymap.unbound("card.due_complete"), "toggle_due_complete", "Due complete", show=False,
                 id="card.due_complete", key_display=":card.due_complete"),
@@ -119,17 +123,110 @@ class CardActionsScreen(Screen):
         if not (card and context):
             return
         lists = context.lists_for(card)
-        choices = [Choice(with_emoji(lst.name), lst.id, "current" if lst.id == card.list_id else "", search=lst.name)
+        choices = [Choice(with_emoji(lst.name), lst, "current" if lst.id == card.list_id else "", search=lst.name)
                    for lst in lists]
-        list_id = await self.app.push_screen_wait(PickerScreen(f"Move “{with_emoji(card.name)}” to…", choices))
-        if list_id is None or list_id == card.list_id:
+        choices.append(Choice(ANOTHER_BOARD.name, ANOTHER_BOARD, search="another board"))
+        title = f"Move “{with_emoji(card.name)}” to…"
+        card_list = await self.app.push_screen_wait(PickerScreen(title, choices))
+        if card_list is None or card_list.id == card.list_id:
             return
+        if card_list is ANOTHER_BOARD:
+            if not (picked := await self.pick_board_list(card, title)):
+                return
+            board, card_list = picked
+            where = f"{with_emoji(board.name)} › {with_emoji(card_list.name)}"
+            moving = self.app.store.move_card_to_board(card, board.id, card_list.id, board, card_list)
+        else:
+            where = with_emoji(card_list.name)
+            moving = self.app.store.move_card(card, card_list.id)
         try:
-            await self.app.store.move_card(card, list_id)
+            await moving
         except BackendError as exc:
             self.notify(str(exc), severity="error")
         else:
-            self.notify(f"Moved to {with_emoji(next(lst.name for lst in lists if lst.id == list_id))}")
+            self.notify(f"Moved to {where}", markup=False)
+            if not self.app.store.find_card(card.id):
+                self.card_gone(card)
+
+    async def pick_board_list(self, card: Card, title: str) -> tuple[Board, CardList] | None:
+        """Ask for another board than the card's, then one of its lists; None if cancelled, or there is no choice
+        (said so)."""
+        store = self.app.store
+        try:
+            boards = [b for b in await store.boards() if b.id != card.board_id]
+        except BackendError as exc:
+            self.notify(str(exc), severity="error")
+            return None
+        if not boards:
+            self.notify("There is no other board")
+            return None
+        board = await self.app.push_screen_wait(PickerScreen(title, [
+            Choice(with_emoji(b.name), b, "★" if b.starred else "", search=b.name) for b in boards]))
+        if board is None:
+            return None
+        try:
+            lists = await store.lists(board.id)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error")
+            return None
+        if not lists:
+            self.notify(f"“{with_emoji(board.name)}” has no lists", markup=False)
+            return None
+        card_list = await self.app.push_screen_wait(PickerScreen(
+            f"{with_emoji(board.name)}: which list?", [Choice(with_emoji(lst.name), lst, search=lst.name)
+                                                       for lst in lists]))
+        return (board, card_list) if card_list else None
+
+    @work
+    async def action_copy_card(self) -> None:
+        card = self.current_card()
+        context = self.app.store.context_for(card.id) if card else None
+        if not (card and context):
+            return
+        store = self.app.store
+        lists = sorted(context.lists_for(card), key=lambda lst: lst.id != card.list_id)  # its own list first
+        choices = [Choice(with_emoji(lst.name), lst, "this list" if lst.id == card.list_id else "", search=lst.name)
+                   for lst in lists]
+        choices.append(Choice(ANOTHER_BOARD.name, ANOTHER_BOARD, search="another board"))
+        title = f"Copy “{with_emoji(card.name)}” to…"
+        card_list = await self.app.push_screen_wait(PickerScreen(title, choices))
+        if card_list is None:
+            return
+        where = with_emoji(card_list.name)
+        if card_list is ANOTHER_BOARD:
+            if not (picked := await self.pick_board_list(card, title)):
+                return
+            board, card_list = picked
+            where = f"{with_emoji(board.name)} › {with_emoji(card_list.name)}"
+        name = await self.app.push_screen_wait(TextPromptScreen(f"Name of the copy of “{with_emoji(card.name)}”",
+                                                                text=card.name))
+        name = " ".join((name or "").split())  # a card's name is one line
+        if not name:
+            return
+        current = store.find_card(card.id) or card
+        order = store.list_order(current) if card_list.id == current.list_id else None
+        if order:
+            pos = position_after(order, current.id)  # just below the original, on its own list
+        elif card_list.id == current.list_id:
+            pos = str(current.pos + 1)  # its board isn't open, so the list's order isn't known
+        else:
+            pos = "top"
+        place = self.place() if isinstance(self, ListScreen) else None
+        try:
+            copy = await store.copy_card(current, card_list, name, pos)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+
+        def show() -> None:
+            if isinstance(self, ListScreen) and self.place() == place:
+                self.select_card(copy.id)
+            self.notify(self.copy_toast(current, copy, where), markup=False)
+
+        self.call_next(show)
+
+    def copy_toast(self, card: Card, copy: Card, where: str) -> str:
+        return f"Copied “{with_emoji(card.name)}” to {where}"
 
     @work
     async def action_comment(self) -> None:
@@ -730,34 +827,192 @@ class BoardScreen(ListScreen):
     BINDINGS = [
         Binding("B", "copy_board_link", "Copy board link", show=False, id="board.copy_link"),
         Binding("U", "archived_cards", "Archived", show=False, id="board.archived"),
+        Binding("H", "list_actions", "List actions", show=False, id="board.list_actions"),
+        Binding("less_than_sign", "move_list('up')", "List towards the start", show=False, id="board.list_up"),
+        Binding("greater_than_sign", "move_list('down')", "List towards the end", show=False, id="board.list_down"),
+        Binding(keymap.unbound("board.new_list"), "new_list", "New list", show=False, id="board.new_list",
+                key_display=":board.new_list"),
+        Binding(keymap.unbound("board.rename_list"), "rename_list", "Rename list", show=False,
+                id="board.rename_list", key_display=":board.rename_list"),
+        Binding(keymap.unbound("board.archive_list"), "archive_list", "Archive list", show=False,
+                id="board.archive_list", key_display=":board.archive_list"),
+        Binding(keymap.unbound("board.list_first"), "move_list('first')", "List to the start", show=False,
+                id="board.list_first", key_display=":board.list_first"),
+        Binding(keymap.unbound("board.list_last"), "move_list('last')", "List to the end", show=False,
+                id="board.list_last", key_display=":board.list_last"),
     ]
 
     def on_mount(self) -> None:
         self.app.store.board_changed.subscribe(self, lambda _: self.redraw())
+        self.app.store.loading_changed.subscribe(self, lambda _: self.redraw())
         self.app.store.notifications_changed.subscribe(self, lambda _: self.redraw())
-        if self.snapshot:
-            self.redraw()
+        self.redraw()  # with no board open, it says so
 
     @property
     def snapshot(self) -> BoardSnapshot | None:
         return self.app.store.snapshot
 
     def new_card_toast(self, card: Card, card_list: CardList) -> str:
-        toast = super().new_card_toast(card, card_list)
+        return super().new_card_toast(card, card_list) + self.filter_hint(card)
+
+    def filter_hint(self, card: Card) -> str:
+        """What a toast adds if the filter hides the card (only a card on the board on screen)."""
         snapshot = self.snapshot
         if snapshot and snapshot.board.id == card.board_id and not self.card_query.matches(card, snapshot):
-            toast += keymap.of(self.app).fill(" (hidden by the filter; {list.clear_filter} clears it)")
-            # only on the board on screen
-        return toast
+            return keymap.of(self.app).fill(" (hidden by the filter; {list.clear_filter} clears it)")
+        return ""
+
+    def no_board_text(self) -> str:
+        """What to say with no board open: nothing while one is loading."""
+        if self.app.store.board_loading:
+            return ""
+        return keymap.of(self.app).fill("No board open ({app.boards} picks one)")
+
+    def say_open_a_board(self) -> None:
+        self.notify(keymap.of(self.app).fill("Open a board first ({app.boards})"))
 
     def board_lists(self) -> list[CardList]:
         """The open board's lists, for a new card; none, having said why, if no board is open or it has none."""
         if not self.snapshot:
-            self.notify(keymap.of(self.app).fill("Open a board first ({app.boards})"))
+            self.say_open_a_board()
             return []
         if not self.snapshot.lists:
             self.notify("This board has no lists")
         return self.snapshot.lists
+
+    def copy_toast(self, card: Card, copy: Card, where: str) -> str:
+        return super().copy_toast(card, copy, where) + self.filter_hint(copy)
+
+    # -- lists ----------------------------------------------------------------------------------------------------
+
+    def current_list(self) -> CardList | None:
+        """The list the list actions act on: the highlighted one in the browser, the highlighted card's in triage."""
+        raise NotImplementedError
+
+    def select_list(self, list_id: str) -> None:
+        """Put the cursor on the list, if the view shows lists."""
+
+    def list_here(self) -> CardList | None:
+        """The current list, for an action that needs one; None, having said why, if there is none."""
+        if not self.snapshot:
+            self.say_open_a_board()
+            return None
+        if not (card_list := self.current_list()):
+            self.notify("This board has no lists" if not self.snapshot.lists else "No list is highlighted")
+        return card_list
+
+    @work
+    async def action_list_actions(self) -> None:
+        if not self.snapshot:
+            self.say_open_a_board()
+            return
+        card_list = self.current_list()
+        if card_list:
+            title = f"List “{with_emoji(card_list.name)}”"
+            choices = [Choice("New list after this one", "new"), Choice("Rename", "rename"),
+                       Choice("Archive (asks first)", "archive"), Choice("Move to the start", "first"),
+                       Choice("Move to the end", "last")]
+        else:
+            title = f"Board “{with_emoji(self.snapshot.board.name)}”"
+            choices = [Choice("New list", "new")]
+        choice = await self.app.push_screen_wait(PickerScreen(title, choices))
+        if choice == "new":
+            await self.make_list()
+        elif choice == "rename":
+            await self.rename_current_list()
+        elif choice == "archive":
+            await self.archive_current_list()
+        elif choice:
+            await self.move_current_list(choice)
+
+    @work
+    async def action_new_list(self) -> None:
+        await self.make_list()
+
+    @work
+    async def action_rename_list(self) -> None:
+        await self.rename_current_list()
+
+    @work
+    async def action_archive_list(self) -> None:
+        await self.archive_current_list()
+
+    @work(group="move_list")  # not exclusive: quick presses queue in the store
+    async def action_move_list(self, where: str) -> None:
+        await self.move_current_list(where)
+
+    async def make_list(self) -> None:
+        """Ask for a name, and make the list just after the current one, at the end if there is none."""
+        if not self.snapshot:
+            self.say_open_a_board()
+            return
+        after = self.current_list()
+        board_id = self.snapshot.board.id
+        name = await self.app.push_screen_wait(TextPromptScreen("New list"))
+        name = " ".join((name or "").split())  # a list's name is one line
+        if not name:
+            return
+        try:
+            card_list = await self.app.store.create_list(board_id, name, after)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+
+        def show() -> None:  # after the redraw the store's signal queued
+            self.select_list(card_list.id)
+            self.notify(f"Added list “{with_emoji(name)}”", markup=False)
+
+        self.call_next(show)
+
+    async def rename_current_list(self) -> None:
+        if not (card_list := self.list_here()):
+            return
+        name = await self.app.push_screen_wait(TextPromptScreen(f"Rename list “{with_emoji(card_list.name)}”",
+                                                                text=card_list.name))
+        name = " ".join((name or "").split())
+        current = self.app.store.list_in_order(card_list)
+        if not name or name == current.name:
+            return
+        try:
+            await self.app.store.rename_list(current, name)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Renamed list to “{with_emoji(name)}”", markup=False)
+
+    async def archive_current_list(self) -> None:
+        if not (card_list := self.list_here()):
+            return
+        name = with_emoji(card_list.name)
+        message = ("Its cards leave the board with it. tui-trello can't restore a list yet; trello.com can (the "
+                   "board's menu, Archived items).")
+        if not await self.app.push_screen_wait(ConfirmScreen(f"Archive list “{name}”?", message, "archive")):
+            return
+        try:
+            await self.app.store.archive_list(card_list)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Archived list “{name}”", markup=False)
+
+    async def move_current_list(self, where: str) -> None:
+        """Move the current list one place `up` or `down` the board, or to the `first` or `last` place."""
+        if not (card_list := self.list_here()):
+            return
+        store = self.app.store
+        try:
+            updated = await store.reorder_list(card_list, where)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        name = with_emoji(card_list.name)
+        if updated is None:
+            self.notify(f"“{name}” is already {'first' if where in ('up', 'first') else 'last'}", markup=False)
+            return
+        lists = store.snapshot.lists if store.snapshot else []
+        place = next((n for n, lst in enumerate(lists, 1) if lst.id == updated.id), 0)
+        self.call_next(lambda: self.select_list(updated.id))
+        self.notify(f"“{name}” is {place} of {len(lists)} lists", markup=False)
 
     def action_copy_board_link(self) -> None:
         if self.snapshot and self.snapshot.board.url:

@@ -28,6 +28,7 @@ from tui_trello.models import (
     Notification,
     Reaction,
     WorkSnapshot,
+    sort_boards,
 )
 
 API_ROOT = "https://api.trello.com/1"
@@ -38,6 +39,9 @@ ATTACHMENT_FIELDS = "name,url,isUpload,bytes,mimeType,date,fileName"
 
 CARD_FIELDS = ("name,desc,idList,idBoard,labels,idMembers,due,start,dueComplete,pos,url,dateLastActivity,badges,"
                "closed,subscribed")
+
+# What a copied card keeps of the original: everything but its comments.
+COPY_KEEPS = "attachments,checklists,customFields,due,start,labels,members,stickers"
 
 SEARCH_LIMIT = 50  # cards asked of each of a search's two requests
 
@@ -80,7 +84,7 @@ class TrelloBackend:
 
     async def boards(self) -> list[Board]:
         data = await self._request("GET", "/members/me/boards", filter="open", fields="name,url,starred")
-        return sorted((Board.from_api(b) for b in data), key=lambda b: (not b.starred, b.name.lower()))
+        return sort_boards(Board.from_api(b) for b in data)
 
     async def board_snapshot(self, board_id: str) -> BoardSnapshot:
         board, lists, cards, members, labels = await asyncio.gather(
@@ -145,6 +149,15 @@ class TrelloBackend:
         data = await self._request("PUT", f"/cards/{card.id}", idList=list_id, pos=pos, fields=CARD_FIELDS)
         return Card.from_api(data)
 
+    async def move_card_to_board(self, card: Card, board_id: str, list_id: str, pos: str = "top") -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", idBoard=board_id, idList=list_id, pos=pos,
+                                   fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def copy_card(self, card: Card, list_id: str, name: str, pos: str = "top") -> Card:
+        body = {"idCardSource": card.id, "idList": list_id, "name": name, "pos": pos, "keepFromSource": COPY_KEEPS}
+        return Card.from_api(await self._request("POST", "/cards", body=body, fields=CARD_FIELDS))
+
     async def create_card(self, list_id: str, name: str, desc: str = "", *, pos: str = "bottom") -> Card:
         body = {"idList": list_id, "name": name, "pos": pos, **({"desc": desc} if desc else {})}
         return Card.from_api(await self._request("POST", "/cards", body=body, fields=CARD_FIELDS))
@@ -155,6 +168,38 @@ class TrelloBackend:
 
     async def delete_card(self, card_id: str) -> None:
         await self._request("DELETE", f"/cards/{card_id}")
+
+    async def lists(self, board_id: str) -> list[CardList]:
+        data = await self._request("GET", f"/boards/{board_id}/lists", filter="open", fields="name,idBoard,pos")
+        return sorted((CardList.from_api(lst) for lst in data), key=lambda lst: lst.pos)
+
+    async def create_list(self, board_id: str, name: str, pos: str = "bottom") -> CardList:
+        body = {"name": name, "idBoard": board_id, "pos": pos}
+        return CardList.from_api(await self._request("POST", "/lists", body=body))
+
+    async def rename_list(self, card_list: CardList, name: str) -> CardList:
+        return CardList.from_api(await self._request("PUT", f"/lists/{card_list.id}", body={"name": name}))
+
+    async def archive_list(self, card_list: CardList) -> CardList:
+        return CardList.from_api(await self._request("PUT", f"/lists/{card_list.id}", closed="true"))
+
+    async def move_list(self, card_list: CardList, pos: str) -> CardList:
+        return CardList.from_api(await self._request("PUT", f"/lists/{card_list.id}", pos=pos))
+
+    async def create_board(self, name: str) -> Board:
+        return Board.from_api(await self._request("POST", "/boards", body={"name": name}))
+
+    async def close_board(self, board_id: str) -> None:
+        await self._request("PUT", f"/boards/{board_id}", closed="true")
+
+    async def set_starred(self, board: Board, starred: bool) -> Board:
+        stars = await self._request("GET", "/members/me/boardStars")
+        star = next((s for s in stars if s.get("idBoard") == board.id), None)
+        if starred and not star:
+            await self._request("POST", "/members/me/boardStars", idBoard=board.id, pos="bottom")
+        elif not starred and star:
+            await self._request("DELETE", f"/members/me/boardStars/{star['id']}")
+        return replace(board, starred=starred)
 
     async def add_comment(self, card_id: str, text: str) -> Comment:
         return Comment.from_api(await self._request("POST", f"/cards/{card_id}/actions/comments", text=text))

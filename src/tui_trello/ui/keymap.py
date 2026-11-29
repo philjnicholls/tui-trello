@@ -46,7 +46,8 @@ WHAT = {
     "app.news": "Show or close the news about tui-trello", "app.quit": "Quit",
     "chord.top": "Jump to the first row", "chord.next_view": "Go to the next view",
     "chord.previous_view": "Go to the previous view",
-    "card.move": "Move the card to another list", "card.comment": "Write a comment",
+    "card.move": "Move the card to another list or board",
+    "card.copy": "Copy the card (not its comments) to a list or board", "card.comment": "Write a comment",
     "card.description": "Edit the description", "card.labels": "Put labels on the card or take them off",
     "card.members": "Put board members on the card or take them off",
     "card.join": "Join the card, or leave it", "card.watch": "Watch the card, or stop watching it",
@@ -65,6 +66,14 @@ WHAT = {
     "list.filter": "Filter the cards on screen", "list.clear_filter": "Clear the filter",
     "list.new_card": "Make a new card", "list.open": "Open the card", "board.copy_link": "Copy the board's link",
     "board.archived": "Archived cards: browse and restore",
+    "board.list_actions": "Menu for the list: new, rename, archive, move",
+    "board.list_up": "Move the list towards the start of the board",
+    "board.list_down": "Move the list towards the end of the board",
+    "board.new_list": "Make a list after this one", "board.rename_list": "Rename the list",
+    "board.archive_list": "Archive the list and its cards (asks first)",
+    "board.list_first": "Move the list to the start of the board",
+    "board.list_last": "Move the list to the end of the board",
+    "boards.star": "Star the board, or unstar it", "boards.close": "Close the board (asks first)",
     "browser.in": "Into the cards; open a card", "browser.out": "Back to the lists", "triage.sort": "Cycle the sort",
     "mywork.preview": "Show or hide the preview", "card_screen.back": "Close the card",
     "notifications.mark_read": "Mark the notification read",
@@ -91,6 +100,7 @@ GROUPS = {
     "card": "on a card: the browser, triage, my work and the card screen",
     "list": "lists of cards: the browser, triage and my work",
     "board": "the open board: the browser and triage",
+    "boards": "the board picker",
     "browser": "the browser's columns",
     "triage": "the triage table",
     "mywork": "my work",
@@ -326,7 +336,8 @@ def contexts() -> list[Context]:
     return found
 
 
-POPUP_NAMES = {"PickerScreen": "the list popups", "LinkPickerScreen": "the links popup",
+POPUP_NAMES = {"PickerScreen": "the list popups", "BoardPickerScreen": "the board picker",
+               "LinkPickerScreen": "the links popup",
                "AttachmentPickerScreen": "the attachments popup", "SearchScreen": "the search popup",
                "CommandLineScreen": "the command line"}
 

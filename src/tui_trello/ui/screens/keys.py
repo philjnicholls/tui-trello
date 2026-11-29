@@ -48,7 +48,8 @@ KEYS = [
     ("Cards", CARDS, [
         ("{list.new_card}", "new card: on the highlighted list (in triage and my work, pick the list first); the "
                             "first line is its name, the lines after it its description", LISTS),
-        ("{card.move}", "move to another list"),
+        ("{card.move}", "move to another list, or another board (the last row)"),
+        ("{card.copy}", "copy, but for its comments, to a list or board"),
         ("{card.comment}", "comment: {editor.enter} sends, {editor.newline} new line, @ mentions someone "
                            "({editor.mention} or {editor.enter} picks)"),
         ("", "in a comment or description, {editor.attach} attaches a file and puts its link in"),
@@ -90,6 +91,13 @@ KEYS = [
                                          "of its own)", {"browser"}),
         ("{board.copy_link}", "copy the link to the board", {"browser", "triage"}),
     ]),
+    ("Lists", {"browser", "triage"}, [
+        ("{board.list_actions}", "menu for the list: new list after it, rename, archive (asks first), move to the "
+                                 "start or end"),
+        ("{board.list_up} {board.list_down}", "move the list one place towards the start, the end"),
+        ("", "the menu's rows are commands too: {board.new_list} {board.rename_list} {board.archive_list} "
+             "{board.list_first} {board.list_last}"),
+    ]),
     ("Notifications", {"notifications"}, [
         ("enter / {list.open}", "open the card and mark its notifications read"),
         ("{notifications.mark_read}", "mark read"),
@@ -108,6 +116,7 @@ KEYS = [
         ("type", "filter"),
         ("{picker.down} {picker.up}", "down, up"),
         ("enter {picker.close}", "choose, cancel"),
+        ("{boards.star} {boards.close}", "board picker: star, close the board (asks first); a new name makes one"),
     ]),
     ("", None, [
         ("{app.help}", "close this"),

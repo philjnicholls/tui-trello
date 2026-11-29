@@ -6,6 +6,7 @@ without touching any screen.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Protocol
@@ -72,6 +73,11 @@ class Board:
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Board:
         return cls(id=data["id"], name=data["name"], url=data.get("url", ""), starred=data.get("starred", False))
+
+
+def sort_boards(boards: Iterable[Board]) -> list[Board]:
+    """Starred boards first, then by name."""
+    return sorted(boards, key=lambda b: (not b.starred, b.name.lower()))
 
 
 @dataclass(frozen=True)
@@ -388,6 +394,18 @@ class BoardSnapshot:
     def remove_card(self, card_id: str) -> None:
         self.cards = [c for c in self.cards if c.id != card_id]
 
+    def add_list(self, card_list: CardList) -> None:
+        self.lists = sorted([*self.lists, card_list], key=lambda lst: lst.pos)
+
+    def replace_list(self, card_list: CardList) -> None:
+        self.lists = sorted((card_list if lst.id == card_list.id else lst for lst in self.lists),
+                            key=lambda lst: lst.pos)
+
+    def remove_list(self, list_id: str) -> None:
+        """Drop the list and its cards, as Trello's board hides them."""
+        self.lists = [lst for lst in self.lists if lst.id != list_id]
+        self.cards = [c for c in self.cards if c.list_id != list_id]
+
 
 @dataclass
 class WorkSnapshot:
@@ -431,3 +449,9 @@ class WorkSnapshot:
 
     def remove_card(self, card_id: str) -> None:
         self.cards = [c for c in self.cards if c.id != card_id]
+
+    def remove_board(self, board_id: str) -> None:
+        """Drop the board, its lists and its cards."""
+        self.boards = {i: b for i, b in self.boards.items() if i != board_id}
+        self.lists = {i: lst for i, lst in self.lists.items() if lst.board_id != board_id}
+        self.cards = [c for c in self.cards if c.board_id != board_id]

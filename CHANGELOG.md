@@ -7,6 +7,20 @@ All notable changes to tui-trello are listed here, newest first. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Lists: `H` opens a menu for the list (new list after it, rename, archive, move to the start or end), and `<` and
+  `>` move it one place along the board. They work in the browser and in triage, where the list is the highlighted
+  card's. `:new_list`, `:rename_list`, `:archive_list`, `:list_first` and `:list_last` have no key and run from the
+  command line, or can be given one in `[keys]`.
+- Move a card to another board: `m` has a last row, Another board…, which picks a board and then its list.
+- Copy a card (`P`) to a list on its board or on another, under a name you choose. The copy keeps the description,
+  labels, members, checklists, attachments and dates, but not the comments.
+- Boards: in the board picker (`b`), type a new name to make a board; `ctrl+s` stars or unstars the highlighted one and
+  `alt+c` closes it (asks first). Closing the open board leaves the browser and triage empty until you pick another.
+- `P`, `H`, `<` and `>` are new default keys: a `[keys]` override that already uses one of them is refused, so move it
+  to another key.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

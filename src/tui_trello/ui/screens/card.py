@@ -30,6 +30,7 @@ class CardScreen(CardActionsScreen):
     def __init__(self, card_id: str, comment_id: str = "") -> None:
         super().__init__()
         self.card_id = card_id
+        self.board_id = ""  # the card's board, once seen: closing it ends this screen
         self.comment_id = comment_id  # a comment to scroll to and mark, from a link to it
 
     def compose(self) -> ComposeResult:
@@ -48,11 +49,18 @@ class CardScreen(CardActionsScreen):
         self.redraw()
         self.query_one(CardView).focus()
 
+    def on_screen_resume(self) -> None:
+        self.redraw()  # its board may have been closed from a picker over it
+
     def redraw(self) -> None:
         if context := self.app.store.context_for(self.card_id):
             card = context.card(self.card_id)
+            self.board_id = card.board_id
             self.query_one("#location", Static).update(visual(Text(with_emoji(context.location(card)), style="bold")))
             self.query_one(CardView).show(card, context, self.comment_id)
+        elif self.board_id in self.app.store.closed_boards and self.app.screen is self:
+            # its board was closed (and my work has no other hold on it); another board opening doesn't end it
+            self.app.pop_screen()
 
     def show_comment(self, comment_id: str) -> None:
         self.comment_id = comment_id
