@@ -16,9 +16,10 @@ meaning ("back out", "go in") depends on the layout.
 
 from __future__ import annotations
 
+import math
 import re
 import webbrowser
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -32,10 +33,22 @@ from textual.widgets import Input
 from tui_trello import quote, when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
-from tui_trello.models import REACTIONS, Board, BoardSnapshot, Card, CardList, Comment
+from tui_trello.models import (
+    LABEL_COLOURS,
+    REACTIONS,
+    Board,
+    BoardSnapshot,
+    Card,
+    CardList,
+    Comment,
+    CustomField,
+    FieldValue,
+    format_number,
+)
 from tui_trello.query import CardQuery
+from tui_trello.store import LABEL_COLOURS as LABEL_COLOUR_NAMES
 from tui_trello.store import NewCardDraft, position_after
-from tui_trello.ui import clipboard, keymap, markdown
+from tui_trello.ui import clipboard, keymap, markdown, render
 from tui_trello.ui.bidi import cut
 from tui_trello.ui.screens.picker import (
     ArchivedCardsScreen,
@@ -43,10 +56,12 @@ from tui_trello.ui.screens.picker import (
     ChecklistPickerScreen,
     Choice,
     ConfirmScreen,
+    HistoryScreen,
     LabelPickerScreen,
     LinkPickerScreen,
     MemberPickerScreen,
     PickerScreen,
+    StickerPickerScreen,
     TextPromptScreen,
 )
 
@@ -89,6 +104,11 @@ class CardActionsScreen(Screen):
         Binding("left_curly_bracket", "reorder('top')", "Top of the list", show=False, id="card.move_top"),
         Binding("right_curly_bracket", "reorder('bottom')", "Bottom of the list", show=False, id="card.move_bottom"),
         Binding("a", "attachments", "Attachments", show=False, id="card.attachments"),
+        Binding("F", "fields", "Fields", show=False, id="card.fields"),
+        Binding("i", "history", "History", show=False, id="card.history"),
+        Binding("O", "cover", "Cover", show=False, id="card.cover"),
+        Binding("V", "vote", "Vote", show=False, id="card.vote"),
+        Binding("K", "stickers", "Stickers", show=False, id="card.stickers"),
         Binding("C", "reply", "Reply", show=False, id="card.reply"),
         Binding("R", "react", "React", show=False, id="card.react"),
         Binding("y", "copy_link", "Copy link", show=False, id="card.copy_link"),
@@ -277,6 +297,155 @@ class CardActionsScreen(Screen):
         if card := self.current_card():
             self.app.push_screen(LabelPickerScreen(card.id))
 
+    @work
+    async def action_fields(self) -> None:
+        """Pick one of the board's custom fields and set the card's value for it."""
+        card = self.current_card()
+        if not card:
+            return
+        store = self.app.store
+        try:
+            fields = await store.custom_fields(card.board_id)
+            extras = await store.card_extras(card.id)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        if not fields:
+            self.notify("This board has no custom fields")
+            return
+        now = datetime.now(UTC)
+        choices = [Choice(field.name, field, render.field_text(field, extras.value(field.id), now).plain)
+                   for field in fields]
+        field = await self.app.push_screen_wait(PickerScreen(f"Fields of “{with_emoji(card.name)}”", choices))
+        if field is None:
+            return
+        try:
+            await self.set_field(card, field, (await store.card_extras(card.id)).value(field.id))
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+
+    async def set_field(self, card: Card, field: CustomField, current: FieldValue | None) -> None:
+        """Ask for the field's new value as its type needs, and send it; a value to clear is offered first."""
+        store = self.app.store
+        title = f"{field.name} of “{with_emoji(card.name)}”"
+        if field.type == "checkbox":  # ticks or unticks at once
+            ticked = not (current and current.checked)
+            await store.set_custom_field(card.id, field, FieldValue(field.id, checked=ticked))
+            return
+        if field.type == "list":
+            choices = [Choice("Clear", "clear")] if current else []
+            choices += [Choice(o.text, o.id, "current" if current and current.option_id == o.id else "",
+                               Text("█ ", style=o.rich_colour or "grey50")) for o in field.options]
+            picked = await self.app.push_screen_wait(PickerScreen(title, choices))
+            if picked is None:
+                return
+            value = None if picked == "clear" else FieldValue(field.id, option_id=picked)
+            await store.set_custom_field(card.id, field, value)
+            return
+        if current:
+            what = await self.app.push_screen_wait(PickerScreen(title, [Choice("Change…", "change"),
+                                                                        Choice("Clear", "clear")]))
+            if what is None:
+                return
+            if what == "clear":
+                await store.set_custom_field(card.id, field, None)
+                return
+        start = ""
+        if current:
+            start = {"text": current.text, "number": format_number(current.number) if current.number is not None
+                     else "", "date": when.editable(current.date) if current.date else ""}[field.type]
+        text = await self.app.push_screen_wait(TextPromptScreen(
+            title, text=start, hint="today, tomorrow, fri, +3, 3 dec, 2026-12-03; add 17:00 for a time"
+            if field.type == "date" else ""))
+        if text is None:
+            return
+        if not text.strip():  # nothing left: clearing the field, as Clear does (and nothing to send if it has no value)
+            if current:
+                await store.set_custom_field(card.id, field, None)
+            return
+        if field.type == "number":
+            try:
+                number = float(text.replace(",", "."))
+                if not math.isfinite(number):
+                    raise ValueError(text)
+            except ValueError:
+                self.notify(f"“{text}” isn't a number", severity="warning", markup=False)
+                return
+            value = FieldValue(field.id, number=number)
+        elif field.type == "date":
+            try:
+                value = FieldValue(field.id, date=when.parse_when(text, datetime.now().astimezone()))
+            except ValueError:
+                self.notify(f"Couldn't read “{text}” as a date: try fri, 3 dec or 2026-12-03", severity="warning",
+                            markup=False)
+                return
+        else:
+            value = FieldValue(field.id, text=text)
+        await store.set_custom_field(card.id, field, value)
+
+    def action_stickers(self) -> None:
+        if card := self.current_card():
+            self.app.push_screen(StickerPickerScreen(card.id))
+
+    @work(group="vote")  # not exclusive: quick presses queue in the store
+    async def action_vote(self) -> None:
+        card = self.current_card()
+        if not card:
+            return
+        try:
+            updated = await self.app.store.toggle_vote(card)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        name = with_emoji(card.name)
+        self.notify(f"Voted for “{name}”" if updated.voted else f"Took your vote off “{name}”", markup=False)
+
+    @work
+    async def action_cover(self) -> None:
+        """Pick a colour or one of the card's images as its cover, or take the cover off."""
+        card = self.current_card()
+        if not card:
+            return
+        store = self.app.store
+        try:
+            attachments = await store.attachments(card.id)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        choices = [Choice("Remove the cover", "remove")] if card.cover else []
+        for name in LABEL_COLOUR_NAMES:
+            current = card.cover and card.cover.color == name
+            choices.append(Choice(name, ("color", name), "current" if current else "",
+                                  Text("█ ", style=LABEL_COLOURS.get(name, "grey50"))))
+        for attachment in attachments:
+            if attachment.is_upload and attachment.mime_type.startswith("image/"):
+                current = card.cover and card.cover.attachment_id == attachment.id
+                choices.append(Choice(with_emoji(attachment.name), ("image", attachment.id),
+                                      "current" if current else "", Text("🖼 "), search=attachment.name))
+        picked = await self.app.push_screen_wait(PickerScreen(f"Cover of “{with_emoji(card.name)}”", choices))
+        if picked is None:
+            return
+        current = store.find_card(card.id) or card
+        try:
+            if picked == "remove":
+                updated = await store.remove_cover(current)
+            elif picked[0] == "color":
+                updated = await store.set_cover(current, color=picked[1])
+            else:
+                updated = await store.set_cover(current, attachment_id=picked[1])
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        if picked == "remove":
+            self.notify("Trello kept the cover" if updated.cover else "Cover removed", markup=False,
+                        severity="warning" if updated.cover else "information")
+        else:
+            self.notify("Cover set")
+
+    def action_history(self) -> None:
+        if card := self.current_card():
+            self.app.push_screen(HistoryScreen(card.name, lambda: self.app.store.card_actions(card.id), on_card=True))
+
     def action_members(self) -> None:
         if card := self.current_card():
             def closed(_result) -> None:
@@ -455,12 +624,13 @@ class CardActionsScreen(Screen):
             self.notify("You have no comments on this card" if mine else "No comments on this card")
             return None
         choices = []
+        now = datetime.now(UTC)
         for comment in comments:
-            when = f"{comment.date:%d %b}" if comment.date else ""
+            posted = when.stamp(comment.date, now) if comment.date else ""
             reactions = " ".join(f"{native}{n}" for _, native, n, _ in comment.reaction_counts(me_id))
             shown, search = label_and_search(comment.text)
             choices.append(Choice(f"{comment.author}: {shown}", comment,
-                                  "  ".join(part for part in (when, reactions) if part),
+                                  "  ".join(part for part in (posted, reactions) if part),
                                   search=f"{comment.author}: {search}"))
         return await self.app.push_screen_wait(PickerScreen(title, choices))
 
@@ -827,6 +997,8 @@ class BoardScreen(ListScreen):
     BINDINGS = [
         Binding("B", "copy_board_link", "Copy board link", show=False, id="board.copy_link"),
         Binding("U", "archived_cards", "Archived", show=False, id="board.archived"),
+        Binding("I", "board_history", "Board history", show=False, id="board.history"),
+        Binding("W", "watch_menu", "Watch", show=False, id="board.watch"),
         Binding("H", "list_actions", "List actions", show=False, id="board.list_actions"),
         Binding("less_than_sign", "move_list('up')", "List towards the start", show=False, id="board.list_up"),
         Binding("greater_than_sign", "move_list('down')", "List towards the end", show=False, id="board.list_down"),
@@ -1017,6 +1189,41 @@ class BoardScreen(ListScreen):
     def action_copy_board_link(self) -> None:
         if self.snapshot and self.snapshot.board.url:
             self.copy(self.snapshot.board.url, "the board")
+
+    @work
+    async def action_watch_menu(self) -> None:
+        """Watch the open board, or the highlighted list, or stop watching it."""
+        if not self.snapshot:
+            self.say_open_a_board()
+            return
+        board, card_list = self.snapshot.board, self.current_list()
+        choices = [Choice(f"{'Stop watching' if board.subscribed else 'Watch'} the board “{with_emoji(board.name)}”",
+                          "board")]
+        if card_list:
+            choices.append(Choice(f"{'Stop watching' if card_list.subscribed else 'Watch'} the list "
+                                  f"“{with_emoji(card_list.name)}”", "list"))
+        choice = await self.app.push_screen_wait(PickerScreen("Watching", choices))
+        if choice is None:
+            return
+        store = self.app.store
+        try:
+            if choice == "board":
+                updated = await store.toggle_board_watching(board)
+                name = f"the board “{with_emoji(board.name)}”"
+            else:
+                updated = await store.toggle_list_watching(card_list)
+                name = f"the list “{with_emoji(card_list.name)}”"
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+            return
+        self.notify(f"Watching {name}" if updated.subscribed else f"Stopped watching {name}", markup=False)
+
+    def action_board_history(self) -> None:
+        if not self.snapshot:
+            self.say_open_a_board()
+            return
+        board = self.snapshot.board
+        self.app.push_screen(HistoryScreen(board.name, lambda: self.app.store.board_actions(board.id), on_card=False))
 
     def action_archived_cards(self) -> None:
         if self.board_lists() and (snapshot := self.snapshot):

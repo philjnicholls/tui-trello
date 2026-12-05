@@ -4,41 +4,52 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from tui_trello import when
-from tui_trello.backend import BackendError
+from tui_trello.backend import ACTIONS_LIMIT, UNSET, VOTE_REFUSED, BackendError, DownloadRefused
 from tui_trello.models import (
+    Action,
     Attachment,
     Board,
     BoardSnapshot,
     Card,
+    CardExtras,
     CardList,
     CardPreview,
     CheckItem,
     Checklist,
     Comment,
+    CustomField,
+    FieldValue,
     Label,
     Member,
     Notification,
     Reaction,
+    Sticker,
     WorkSnapshot,
+    format_number,
     sort_boards,
 )
 
 API_ROOT = "https://api.trello.com/1"
 
-CHECK_ITEM_FIELDS = "name,state,pos"
+BOARD_FIELDS = "name,url,starred,subscribed"
+LIST_FIELDS = "name,idBoard,pos,subscribed"
+
+CHECK_ITEM_FIELDS = "name,state,pos,due,idMember"
 
 ATTACHMENT_FIELDS = "name,url,isUpload,bytes,mimeType,date,fileName"
 
 CARD_FIELDS = ("name,desc,idList,idBoard,labels,idMembers,due,start,dueComplete,pos,url,dateLastActivity,badges,"
-               "closed,subscribed")
+               "closed,subscribed,cover")
 
 # What a copied card keeps of the original: everything but its comments.
 COPY_KEEPS = "attachments,checklists,customFields,due,start,labels,members,stickers"
@@ -49,6 +60,14 @@ SEARCH_LIMIT = 50  # cards asked of each of a search's two requests
 # dropped connection) may come after Trello has.
 NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.UnsupportedProtocol,
             httpx.LocalProtocolError, httpx.ProxyError, httpx.InvalidURL)
+
+
+def position(pos: str) -> str | float:
+    """`pos` for a JSON body: "top" and "bottom" as they are, a number written as text as a number."""
+    try:
+        return float(pos)
+    except ValueError:
+        return pos
 
 
 class TrelloBackend:
@@ -83,13 +102,13 @@ class TrelloBackend:
         return Member.from_api(await self._request("GET", "/members/me", fields="fullName,username"))
 
     async def boards(self) -> list[Board]:
-        data = await self._request("GET", "/members/me/boards", filter="open", fields="name,url,starred")
+        data = await self._request("GET", "/members/me/boards", filter="open", fields=BOARD_FIELDS)
         return sort_boards(Board.from_api(b) for b in data)
 
     async def board_snapshot(self, board_id: str) -> BoardSnapshot:
         board, lists, cards, members, labels = await asyncio.gather(
-            self._request("GET", f"/boards/{board_id}", fields="name,url,starred"),
-            self._request("GET", f"/boards/{board_id}/lists", filter="open", fields="name,idBoard,pos"),
+            self._request("GET", f"/boards/{board_id}", fields=BOARD_FIELDS),
+            self._request("GET", f"/boards/{board_id}/lists", filter="open", fields=LIST_FIELDS),
             self._request("GET", f"/boards/{board_id}/cards", filter="open", fields=CARD_FIELDS),
             self._request("GET", f"/boards/{board_id}/members", fields="fullName,username"),
             self._request("GET", f"/boards/{board_id}/labels", fields="name,color"),
@@ -122,14 +141,14 @@ class TrelloBackend:
                            {m["id"]: Member.from_api(m) for m in members}, archived)
 
     async def board(self, board_id: str) -> Board:
-        return Board.from_api(await self._request("GET", f"/boards/{board_id}", fields="name,url,starred"))
+        return Board.from_api(await self._request("GET", f"/boards/{board_id}", fields=BOARD_FIELDS))
 
     async def my_work(self) -> WorkSnapshot:
         me, cards, boards = await asyncio.gather(
             self._request("GET", "/members/me", fields="fullName,username"),
             self._request("GET", "/members/me/cards", filter="open", fields=CARD_FIELDS),
-            self._request("GET", "/members/me/boards", filter="open", fields="name,url,starred", lists="open",
-                          list_fields="name,idBoard,pos"),
+            self._request("GET", "/members/me/boards", filter="open", fields=BOARD_FIELDS, lists="open",
+                          list_fields=LIST_FIELDS),
         )
         lists = {lst["id"]: CardList.from_api(lst) for b in boards for lst in b.get("lists") or ()}
         return WorkSnapshot(
@@ -170,7 +189,7 @@ class TrelloBackend:
         await self._request("DELETE", f"/cards/{card_id}")
 
     async def lists(self, board_id: str) -> list[CardList]:
-        data = await self._request("GET", f"/boards/{board_id}/lists", filter="open", fields="name,idBoard,pos")
+        data = await self._request("GET", f"/boards/{board_id}/lists", filter="open", fields=LIST_FIELDS)
         return sorted((CardList.from_api(lst) for lst in data), key=lambda lst: lst.pos)
 
     async def create_list(self, board_id: str, name: str, pos: str = "bottom") -> CardList:
@@ -200,6 +219,14 @@ class TrelloBackend:
         elif not starred and star:
             await self._request("DELETE", f"/members/me/boardStars/{star['id']}")
         return replace(board, starred=starred)
+
+    async def set_board_watching(self, board: Board, watching: bool) -> Board:
+        data = await self._request("PUT", f"/boards/{board.id}", subscribed="true" if watching else "false")
+        return replace(board, subscribed=bool(data.get("subscribed", watching)))
+
+    async def set_list_watching(self, card_list: CardList, watching: bool) -> CardList:
+        data = await self._request("PUT", f"/lists/{card_list.id}", subscribed="true" if watching else "false")
+        return replace(card_list, subscribed=bool(data.get("subscribed", watching)))
 
     async def add_comment(self, card_id: str, text: str) -> Comment:
         return Comment.from_api(await self._request("POST", f"/cards/{card_id}/actions/comments", text=text))
@@ -285,6 +312,30 @@ class TrelloBackend:
                                    fields=CARD_FIELDS)
         return Card.from_api(data)
 
+    async def add_vote(self, card: Card, member_id: str) -> Card:
+        try:
+            await self._request("POST", f"/cards/{card.id}/membersVoted", value=member_id)
+        except BackendError as exc:
+            if exc.unsure:
+                raise
+            raise BackendError(VOTE_REFUSED.format(exc)) from exc
+        try:
+            return await self.card(card.id)  # the reply's shape is undocumented: read the card back
+        except BackendError:  # the vote is cast; don't report it failed
+            return replace(card, votes=card.votes + 1, voted=True)
+
+    async def remove_vote(self, card: Card, member_id: str) -> Card:
+        try:
+            await self._request("DELETE", f"/cards/{card.id}/membersVoted/{member_id}")
+        except BackendError as exc:
+            if exc.unsure:
+                raise
+            raise BackendError(VOTE_REFUSED.format(exc)) from exc
+        try:
+            return await self.card(card.id)
+        except BackendError:
+            return replace(card, votes=max(card.votes - 1, 0), voted=False)
+
     async def set_due(self, card: Card, due: datetime | None) -> Card:
         # In the body, so that None goes as a JSON null, which clears the date.
         data = await self._request("PUT", f"/cards/{card.id}", body={"due": when.to_api(due)}, fields=CARD_FIELDS)
@@ -303,6 +354,17 @@ class TrelloBackend:
         data = await self._request("PUT", f"/cards/{card.id}", body={"name": name}, fields=CARD_FIELDS)
         return Card.from_api(data)
 
+    async def set_cover(self, card: Card, *, color: str | None = None, attachment_id: str | None = None) -> Card:
+        # The other field goes as null, so that a colour replaces an image and the other way round.
+        cover = {"color": color, "idAttachment": None, "idUploadedBackground": None} if color else {
+            "idAttachment": attachment_id, "color": None, "idUploadedBackground": None}
+        data = await self._request("PUT", f"/cards/{card.id}", body={"cover": cover}, fields=CARD_FIELDS)
+        return Card.from_api(data)
+
+    async def remove_cover(self, card: Card) -> Card:
+        data = await self._request("PUT", f"/cards/{card.id}", body={"cover": None}, fields=CARD_FIELDS)
+        return Card.from_api(data)
+
     async def archived_cards(self, board_id: str) -> list[Card]:
         data = await self._request("GET", f"/boards/{board_id}/cards/closed", fields=CARD_FIELDS)
         cards = [Card.from_api(c) for c in data]
@@ -317,6 +379,19 @@ class TrelloBackend:
         if color:
             params["color"] = color
         return Label.from_api(await self._request("POST", "/labels", **params))
+
+    async def update_label(self, label: Label, *, name: str | None = None, color: str | None = UNSET) -> Label:
+        # A JSON body, so that None goes as a null colour.
+        body: dict[str, Any] = {**({"name": name} if name is not None else {}),
+                                **({} if color is UNSET else {"color": color})}
+        data = await self._request("PUT", f"/labels/{label.id}", body=body)
+        updated = Label.from_api(data) if isinstance(data, dict) and "id" in data else label
+        # What Trello answers is what shows; if it leaves a field out, ours is the one sent.
+        return replace(updated, **({"name": name} if name is not None and "name" not in data else {}),
+                       **({"color": color} if color is not UNSET and "color" not in data else {}))
+
+    async def delete_label(self, label_id: str) -> None:
+        await self._request("DELETE", f"/labels/{label_id}")
 
     async def checklists(self, card_id: str) -> list[Checklist]:
         data = await self._request("GET", f"/cards/{card_id}/checklists", fields="name,pos",
@@ -335,6 +410,43 @@ class TrelloBackend:
     async def create_checklist(self, card_id: str, name: str) -> Checklist:
         return Checklist.from_api(await self._request("POST", f"/cards/{card_id}/checklists", name=name))
 
+    async def update_check_item(self, card_id: str, item: CheckItem, *, name: str | None = None,
+                                pos: str | None = None, due: datetime | None = UNSET,
+                                member_id: str | None = UNSET) -> CheckItem:
+        # A JSON body, so that None goes as a null, which clears the due date or the assignee.
+        body: dict[str, Any] = {}
+        if name is not None:
+            body["name"] = name
+        if pos is not None:
+            body["pos"] = position(pos)
+        if due is not UNSET:
+            body["due"] = when.to_api(due)
+        if member_id is not UNSET:
+            body["idMember"] = member_id
+        try:
+            data = await self._request("PUT", f"/cards/{card_id}/checkItem/{item.id}", body=body)
+        except BackendError as exc:
+            if exc.unsure or not ({"due", "idMember"} & body.keys()) or not str(exc).startswith("Trello returned"):
+                raise
+            raise BackendError("Trello refused that: a checklist item's due date and assignee may need a paid "
+                               f"workspace. {exc}") from exc
+        return CheckItem.from_api(data)
+
+    async def delete_check_item(self, card_id: str, item_id: str) -> None:
+        await self._request("DELETE", f"/cards/{card_id}/checkItem/{item_id}")
+
+    async def update_checklist(self, checklist: Checklist, *, name: str | None = None,
+                               pos: str | None = None) -> Checklist:
+        body: dict[str, Any] = {**({"name": name} if name is not None else {}),
+                                **({"pos": position(pos)} if pos is not None else {})}
+        data = await self._request("PUT", f"/checklists/{checklist.id}", body=body)
+        updated = Checklist.from_api(data)
+        # The reply may not list the items: keep the ones we have then.
+        return updated if "checkItems" in data else replace(updated, items=checklist.items)
+
+    async def delete_checklist(self, checklist_id: str) -> None:
+        await self._request("DELETE", f"/checklists/{checklist_id}")
+
     async def attachments(self, card_id: str) -> list[Attachment]:
         data = await self._request("GET", f"/cards/{card_id}/attachments", fields=ATTACHMENT_FIELDS)
         return [Attachment.from_api(a) for a in data]
@@ -352,6 +464,86 @@ class TrelloBackend:
     async def attach_link(self, card_id: str, url: str, name: str = "") -> Attachment:
         params = {"url": url, **({"name": name} if name else {})}
         return Attachment.from_api(await self._request("POST", f"/cards/{card_id}/attachments", **params))
+
+    async def delete_attachment(self, card_id: str, attachment_id: str) -> None:
+        await self._request("DELETE", f"/cards/{card_id}/attachments/{attachment_id}")
+
+    async def rename_attachment(self, card_id: str, attachment: Attachment, name: str) -> Attachment:
+        try:
+            data = await self._request("PUT", f"/cards/{card_id}/attachments/{attachment.id}", body={"name": name})
+        except BackendError as exc:
+            # Trello's API reference documents no such request (trello.com makes it): a refusal says so plainly.
+            if re.match(r"Trello returned (400|404|405) ", str(exc)):
+                raise BackendError("Trello doesn't let apps rename attachments; rename it on trello.com") from exc
+            raise
+        return Attachment.from_api(data) if isinstance(data, dict) and "id" in data else replace(attachment, name=name)
+
+    async def download_attachment(self, card_id: str, attachment: Attachment, dest: Path) -> None:
+        """Save an upload to `dest`. The request goes to Trello's API host, built from the ids (never from the
+        attachment's own URL), so the bearer token is sent nowhere else; httpx drops it on a redirect to another host.
+        The file is written under a name of its own and renamed once whole, so a failure leaves no partial file."""
+        file_name = quote(attachment.file_name or attachment.name, safe="")
+        path = f"/cards/{card_id}/attachments/{attachment.id}/download/{file_name}"
+        part = dest.with_name(f".{dest.name}.part")
+        try:
+            try:
+                async with self._http.stream("GET", path, follow_redirects=True) as response:
+                    if response.status_code in (401, 403):
+                        raise DownloadRefused(f"Trello refused the download ({response.status_code})")
+                    if response.is_error:
+                        raise BackendError(f"Trello returned {response.status_code} for the download",
+                                           unsure=response.is_server_error)
+                    with part.open("wb") as file:
+                        async for chunk in response.aiter_bytes():
+                            file.write(chunk)
+                part.replace(dest)
+            except httpx.HTTPError as exc:
+                raise BackendError(f"Could not reach Trello: {exc}") from exc
+            except OSError as exc:
+                raise BackendError(f"Could not write {dest}: {exc.strerror}") from exc
+        finally:
+            part.unlink(missing_ok=True)
+
+    async def custom_fields(self, board_id: str) -> list[CustomField]:
+        data = await self._request("GET", f"/boards/{board_id}/customFields")
+        return sorted((CustomField.from_api(f) for f in data), key=lambda f: f.pos)
+
+    async def card_extras(self, card_id: str) -> CardExtras:
+        data = await self._request("GET", f"/cards/{card_id}", fields="id", stickers="true", customFieldItems="true")
+        return CardExtras.from_api(data)
+
+    async def set_custom_field(self, card_id: str, field: CustomField, value: FieldValue | None) -> None:
+        if field.type == "list":
+            body: dict[str, Any] = {"idValue": value.option_id if value else ""}
+        elif value is None:
+            body = {"value": ""}
+        elif field.type == "number":
+            body = {"value": {"number": format_number(value.number) if value.number is not None else ""}}
+        elif field.type == "date":
+            body = {"value": {"date": when.to_api(value.date)}}
+        elif field.type == "checkbox":
+            body = {"value": {"checked": "true" if value.checked else "false"}}
+        else:
+            body = {"value": {"text": value.text}}
+        await self._request("PUT", f"/cards/{card_id}/customField/{field.id}/item", body=body)
+
+    async def card_actions(self, card_id: str) -> list[Action]:
+        return await self._actions(f"/cards/{card_id}/actions")
+
+    async def board_actions(self, board_id: str) -> list[Action]:
+        return await self._actions(f"/boards/{board_id}/actions")
+
+    async def _actions(self, path: str) -> list[Action]:
+        data = await self._request("GET", path, filter="all", limit=ACTIONS_LIMIT,
+                                   memberCreator_fields="fullName,username")
+        return [Action.from_api(a) for a in data]  # Trello returns newest first
+
+    async def add_sticker(self, card_id: str, image: str, *, left: float = 0, z_index: int = 0) -> Sticker:
+        data = await self._request("POST", f"/cards/{card_id}/stickers", image=image, top=0, left=left, zIndex=z_index)
+        return Sticker.from_api(data)
+
+    async def remove_sticker(self, card_id: str, sticker_id: str) -> None:
+        await self._request("DELETE", f"/cards/{card_id}/stickers/{sticker_id}")
 
     async def notifications(self) -> list[Notification]:
         # reactions: on a reactionAdded notification, the emoji given. Unlike data, it only comes if named here.

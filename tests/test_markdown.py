@@ -1,8 +1,11 @@
 import io
 
+import pytest
 from rich.console import Console
 
 from tui_trello.ui.markdown import Link, inline, links, render
+
+pytestmark = pytest.mark.usefixtures("unshaped")  # these are about layout: the raw Arabic letters, reordered
 
 
 def lines(source: str, width: int = 40) -> list[str]:

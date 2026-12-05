@@ -5,6 +5,7 @@ shows a tip on using the app instead, a new one every so often."""
 from __future__ import annotations
 
 import random
+from datetime import UTC, datetime
 
 from rich.console import Group, RenderableType
 from rich.style import Style
@@ -14,15 +15,20 @@ from textual.app import ComposeResult
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Static
 
+from tui_trello import when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
 from tui_trello.models import (
     Attachment,
     Card,
     CardContext,
+    CardExtras,
     CheckItem,
     Checklist,
     Comment,
+    CustomField,
+    Member,
+    sticker_emoji,
 )
 from tui_trello.ui import keymap, markdown, render
 from tui_trello.ui.bidi import BidiText, visual
@@ -39,8 +45,9 @@ class CardView(VerticalScroll):
     CardView #card-desc { margin-bottom: 1; }
     CardView #card-comments { height: auto; margin-bottom: 1; min-height: 1; }
     CardView .comment.target { border-left: thick $accent; padding-left: 1; }
-    CardView .checklists, CardView .attachments { display: none; }
-    CardView .checklists.visible, CardView .attachments.visible { display: block; }
+    CardView .checklists, CardView .attachments, CardView .fields { display: none; }
+    CardView .checklists.visible, CardView .attachments.visible, CardView .fields.visible { display: block; }
+    CardView #card-fields { margin-bottom: 1; }
     CardView #card-attachments { margin-bottom: 1; }
     CardView #card-checklists { margin-bottom: 1; }
     CardView #card-body { height: auto; }
@@ -74,11 +81,17 @@ class CardView(VerticalScroll):
         self.app.store.drafts_changed.subscribe(self, self.on_draft_changed)
         self.app.store.notifications_changed.subscribe(self, lambda _: self.on_notifications_changed())
         self.app.store.comments_changed.subscribe(self, self.on_comments_changed)
+        self.app.store.extras_changed.subscribe(self, self.on_extras_changed)
         self.app.done_check_items_toggled.subscribe(self, lambda _: self.redraw_checklists())
 
     def on_comments_changed(self, card_id: str) -> None:
         if self.card and self.card.id == card_id:
             self.load_comments(self.card)
+
+    def on_extras_changed(self, card_id: str) -> None:
+        if self.card and self.context and self.card.id == card_id:
+            self.show_meta(self.card, self.context)
+            self.load_extras(self.card)
 
     def on_notifications_changed(self) -> None:
         if self.card and self.context:
@@ -95,6 +108,8 @@ class CardView(VerticalScroll):
             yield Static(id="card-meta")
             yield Static("Description", classes="section")
             yield Static(id="card-desc")
+            yield Static("Fields", classes="section fields")
+            yield Static(id="card-fields", classes="fields")
             yield Static("Attachments", classes="section attachments")
             yield Static(id="card-attachments", classes="attachments")
             yield Static("Checklists", classes="section checklists")
@@ -132,6 +147,10 @@ class CardView(VerticalScroll):
         self.query_one("#card-title", Static).update(BidiText(with_emoji(card.name)))
         self.show_meta(card, context)
         self.show_description(card.desc)
+        if not same_card:
+            self.query(".fields").remove_class("visible")
+        self.sections_loading.add("extras")
+        self.load_extras(card)
         self.load_comments(card)  # clears the comments of another card; the top bar's spinner shows it loading
         if card.attachment_count or self.app.store.has_attachments(card.id):
             self.sections_loading.add("attachments")
@@ -150,6 +169,14 @@ class CardView(VerticalScroll):
             ("in ", "dim"), visual(Text(with_emoji(context.location(card)), style="bold")), "  ",
             render.badges(card, unread=self.app.store.unread_by_card()[card.id]), "\n",
         )
+        if card.cover:
+            meta.append_text(self.cover_line(card))
+        if (extras := self.app.store.cached_extras(card.id)) and extras.stickers:
+            emoji = " ".join(sticker_emoji(s.image) for s in extras.stickers)
+            meta.append_text(Text.assemble(("Stickers ", "dim"), emoji, "\n"))
+        if dates := render.dates_line(card):
+            meta.append_text(dates)
+            meta.append("\n")
         names = [context.members[m].full_name for m in card.member_ids if m in context.members]
         if names:
             meta.append_text(Text.assemble(("👤 ", "dim"), Text(", ", style="cyan").join(
@@ -163,6 +190,18 @@ class CardView(VerticalScroll):
             meta.append_text(Text.assemble("\n", ("✐ draft", "bold yellow"),
                                            (f"  {key if self.KEY_HINTS else ''}{what}", "yellow")))
         self.query_one("#card-meta", Static).update(meta)
+
+    def cover_line(self, card: Card) -> Text:
+        """"Cover: green", or the name of the attachment that is the cover, if its attachments are loaded."""
+        cover = card.cover
+        if cover is None:
+            return Text("")
+        if cover.color:
+            what = Text(cover.color, style=cover.rich_colour)
+        else:
+            known = {a.id: a.name for a in self.app.store.cached_attachments(card.id)}
+            what = visual(Text(with_emoji(known.get(cover.attachment_id or "", "image"))))
+        return Text.assemble(("Cover: ", "dim"), what, "\n")
 
     def show_description(self, desc: str) -> None:
         self.query_one("#card-desc", Static).update(
@@ -179,7 +218,8 @@ class CardView(VerticalScroll):
             parts.append(BidiText(Text.assemble(
                 markdown.inline(checklist.name, Style(bold=True)), "  ",
                 (f"☑ {checklist.done}/{len(checklist.items)}", "green" if done else "dim"))))
-            parts += [self.item_line(item) for item in checklist.items if shown or not item.checked]
+            members = self.context.members if self.context else {}
+            parts += [self.item_line(item, members) for item in checklist.items if shown or not item.checked]
             if not shown and checklist.done:
                 parts.append(Text(f"{checklist.done} done hidden", style="dim italic"))
             parts.append(Text(""))
@@ -193,10 +233,16 @@ class CardView(VerticalScroll):
         self.query_one("#card-checklists", Static).update(Group(*parts))
 
     @staticmethod
-    def item_line(item: CheckItem) -> BidiText:
-        return BidiText(
-            Text.assemble(("☑ ", "green"), markdown.inline(item.name, Style(dim=True, strike=True), clickable=True))
-            if item.checked else Text.assemble(("☐ ", "dim"), markdown.inline(item.name, clickable=True)))
+    def item_line(item: CheckItem, members: dict[str, Member] | None = None) -> BidiText:
+        """One check item: its box, its name, then who it is assigned to (initials) and when it is due."""
+        line = (Text.assemble(("☑ ", "green"), markdown.inline(item.name, Style(dim=True, strike=True), clickable=True))
+                if item.checked else Text.assemble(("☐ ", "dim"), markdown.inline(item.name, clickable=True)))
+        if member := (members or {}).get(item.member_id):
+            line.append(f"  {member.initials}", style="cyan")
+        if item.due:
+            line.append("  ")
+            line.append_text(render.due_badge(item.due, item.checked))
+        return BidiText(line)
 
     def redraw_checklists(self) -> None:
         """After `X`: the same checklists again, without scrolling, so the reader keeps their place."""
@@ -210,6 +256,34 @@ class CardView(VerticalScroll):
         if rows and self.KEY_HINTS:
             rows.append(Text(keymap.of(self.app).fill("{card.attachments}: open, save or add"), style="dim"))
         self.query_one("#card-attachments", Static).update(Group(*rows))
+        if self.card is not None and self.card.cover and self.context is not None:
+            self.show_meta(self.card, self.context)  # an image cover is named by its attachment
+
+    def show_fields(self, shown: tuple[list[CustomField], CardExtras]) -> None:
+        """The board's custom fields with this card's values, one line each; the section is hidden when the board has
+        none. The card's stickers go in its meta, which is drawn again once they are in."""
+        fields, extras = shown
+        self.query(".fields").set_class(bool(fields), "visible")
+        rows = [Text.assemble((f"{field.name}: ", "dim"), render.field_text(field, extras.value(field.id)))
+                for field in fields]
+        if rows and self.KEY_HINTS:
+            rows.append(Text(keymap.of(self.app).fill("{card.fields}: set a field"), style="dim"))
+        self.query_one("#card-fields", Static).update(Group(*rows))
+        if self.card is not None and self.context is not None:
+            self.show_meta(self.card, self.context)
+
+    @work(exclusive=True, group="extras")
+    async def load_extras(self, card: Card) -> None:
+        def failed(exc: BackendError) -> None:
+            self.query(".fields").add_class("visible")
+            self.query_one("#card-fields", Static).update(Text(str(exc), style="red"))
+
+        async def fetch(card_id: str) -> tuple[list[CustomField], CardExtras]:
+            store = self.app.store
+            fields = await store.custom_fields(card.board_id) if card.board_id else []  # a card seen by a link, maybe
+            return fields, await store.card_extras(card_id)
+
+        await self.load_section("extras", card, fetch, self.show_fields, failed)
 
     @work(exclusive=True, group="attachments")
     async def load_attachments(self, card: Card) -> None:
@@ -296,9 +370,14 @@ class CardView(VerticalScroll):
                 await container.mount(widget, before=index if index < len(container.children) else None)
 
     def comment_body(self, comment: Comment, me_id: str) -> Group:
-        when = f"{comment.date:%d %b %H:%M}" if comment.date else ""
+        now = datetime.now(UTC)
+        posted = ""
+        if comment.date:
+            posted = f"{when.stamp(comment.date, now)} · {when.relative(comment.date, now)}"
+            if comment.edited:
+                posted += " · edited"
         parts: list[RenderableType] = [
-            Text.assemble(("● ", "magenta"), visual(Text(comment.author, style="bold")), "  ", (when, "dim")),
+            Text.assemble(("● ", "magenta"), visual(Text(comment.author, style="bold")), "  ", (posted, "dim")),
             markdown.render(comment.text, clickable=True)]
         if counts := comment.reaction_counts(me_id):
             parts.append(Text("  ").join(self.reaction(comment, name, native, n, mine, me_id)

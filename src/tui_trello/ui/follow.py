@@ -5,13 +5,14 @@ the web browser."""
 from __future__ import annotations
 
 import webbrowser
+from datetime import UTC, datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
 from rich.text import Text
 from textual.worker import WorkerCancelled
 
-from tui_trello import links
+from tui_trello import links, when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
 from tui_trello.models import Card
@@ -118,10 +119,11 @@ async def show_card(app, card_id: str, board_id: str, comment_id: str = "") -> L
 async def link_choices(app, card: Card) -> list[Choice[str]]:
     """Every distinct link in the card's description, comments and checklist items, in that order."""
     store = app.store
+    now = datetime.now(UTC)
     found: list[tuple[markdown.Link, str]] = [(link, "description") for link in markdown.links(card.desc)]
     for comment in await store.comments(card.id):
-        when = f", {comment.date:%d %b}" if comment.date else ""
-        found += [(link, f"{comment.author}'s comment{when}") for link in markdown.links(comment.text)]
+        date = f", {when.stamp(comment.date, now)}" if comment.date else ""
+        found += [(link, f"{comment.author}'s comment{date}") for link in markdown.links(comment.text)]
     if card.checklist[1] or store.has_checklists(card.id):
         for checklist in await store.checklists(card.id):
             for item in checklist.items:

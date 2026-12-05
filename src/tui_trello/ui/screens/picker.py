@@ -8,6 +8,7 @@ import re
 import webbrowser
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Generic, TypeVar
 
@@ -24,13 +25,15 @@ from textual.timer import Timer
 from textual.widgets import Input, Label, OptionList, TextArea
 from textual.widgets.option_list import Option
 
-from tui_trello import links
-from tui_trello.backend import BackendError
+from tui_trello import links, when
+from tui_trello.backend import ACTIONS_LIMIT, BackendError, DownloadRefused
 from tui_trello.emoji import with_emoji
 from tui_trello.files import human_size
 from tui_trello.mentions import candidates, typing_mention
-from tui_trello.models import Attachment, Board, Card, Checklist, Member
-from tui_trello.ui import clipboard, keymap, markdown
+from tui_trello.models import LABEL_COLOURS, STICKERS, Action, Attachment, Board, Card, Checklist, Member, sticker_emoji
+from tui_trello.models import Label as TrelloLabel
+from tui_trello.store import LABEL_COLOURS as LABEL_COLOUR_NAMES
+from tui_trello.ui import clipboard, keymap, markdown, render
 from tui_trello.ui.bidi import BidiText, has_rtl
 from tui_trello.ui.commands import match_score
 from tui_trello.ui.render import ago, unread_badge
@@ -457,9 +460,12 @@ class TextPromptScreen(ModalScreen[str | None]):
 
 class LabelPickerScreen(PickerScreen):
     """A card's labels: Enter puts the highlighted label on the card or takes it off, and the picker stays open
-    so several can be changed; typing a name that doesn't exist offers to create it."""
+    so several can be changed; typing a name that doesn't exist offers to create it. ctrl+r opens a menu for the
+    highlighted label: rename it, change its colour, or delete it from the board."""
 
-    HINT = "enter: on/off · a new name creates it · {picker.close}: done"
+    HINT = "enter: on/off · a new name creates it · {popup.edit}: edit the label · {picker.close}: done"
+
+    BINDINGS = [Binding("ctrl+r", "row_menu", "Edit", show=False, id="popup.edit")]
 
     def __init__(self, card_id: str) -> None:
         self.card_id = card_id
@@ -507,6 +513,46 @@ class LabelPickerScreen(PickerScreen):
         if highlighted is not None and not isinstance(value, tuple):
             self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
 
+    def highlighted_label(self) -> TrelloLabel | None:
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is None or highlighted >= len(self.shown):
+            return None
+        value = self.shown[highlighted].value
+        return None if isinstance(value, tuple) else value  # the "create" row isn't a label
+
+    @work(group="row_menu")
+    async def action_row_menu(self) -> None:
+        if not (label := self.highlighted_label()):
+            return
+        shown = label.name or label.color or "?"
+        verb = await self.app.push_screen_wait(PickerScreen(f"Label “{shown}”", [
+            Choice("Rename…", "rename"), Choice("Colour…", "colour"),
+            Choice("Delete from the board (asks first)", "delete")]))
+        store, board_id = self.app.store, self.card.board_id
+        try:
+            if verb == "rename":
+                name = await self.app.push_screen_wait(TextPromptScreen(f"Rename the label “{shown}”", text=label.name))
+                name = " ".join((name or "").split())
+                if name and name != label.name:
+                    await store.edit_label(board_id, label, name=name)
+            elif verb == "colour":
+                colours = [Choice(name, name, "current" if name == label.color else "",
+                                  Text("█ ", style=LABEL_COLOURS.get(name, "grey50"))) for name in LABEL_COLOUR_NAMES]
+                colours.append(Choice("No colour", "none", "current" if not label.color else "",
+                                      Text("█ ", style="grey50")))
+                colour = await self.app.push_screen_wait(PickerScreen(f"Colour of “{shown}”", colours))
+                if colour is not None and (colour if colour != "none" else None) != label.color:
+                    await store.edit_label(board_id, label, color=None if colour == "none" else colour)
+            elif verb == "delete":
+                message = "It comes off every card on the board."
+                if await self.app.push_screen_wait(ConfirmScreen(f"Delete the label “{shown}”?", message, "delete")):
+                    await store.delete_label(board_id, label)
+                    self.notify(f"Deleted the label “{shown}”", markup=False)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+        self.choices = await self.label_choices()
+        self.refilter()
+
 
 class BoardPickerScreen(PickerScreen[str]):
     """The boards: Enter dismisses with the highlighted one's id, for the caller to open; typing a name no board has
@@ -532,7 +578,8 @@ class BoardPickerScreen(PickerScreen[str]):
         unread = store.unread_by_board()
         boards = await store.boards()
         self.boards = {board.id: board for board in boards}
-        return [Choice(with_emoji(board.name), board.id, "★" if board.starred else "",
+        return [Choice(with_emoji(board.name), board.id,
+                       " ".join(mark for mark, on in (("★", board.starred), ("👀", board.subscribed)) if on),
                        Text.assemble(unread_badge(unread[board.id]), " ") if unread[board.id] else None,
                        search=board.name)
                 for board in boards]
@@ -676,6 +723,83 @@ class MemberPickerScreen(PickerScreen):
             self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
 
 
+class StickerPickerScreen(PickerScreen):
+    """A card's stickers and Trello's free ones: Enter on one the card has takes it off, on any other puts it on, and
+    the picker stays open so several can be changed."""
+
+    HINT = "enter: put on / take off · {picker.close}: done"
+
+    def __init__(self, card_id: str) -> None:
+        self.card_id = card_id
+        super().__init__("Stickers", self.sticker_choices)
+
+    async def sticker_choices(self) -> list[Choice]:
+        from tui_trello.ui.bidi import visual
+
+        store = self.app.store
+        if card := store.find_card(self.card_id):
+            title = Text.assemble("Stickers on “", visual(with_emoji(card.name)), "”")
+            self.query_one(".title", Label).update(title)
+        extras = await store.card_extras(self.card_id)
+        on = [Choice(s.image, ("remove", s), "on the card", Text(f"{sticker_emoji(s.image)} "))
+              for s in extras.stickers]
+        return on + [Choice(name, ("add", name), "", Text(f"{emoji} ")) for name, emoji in STICKERS]
+
+    def choose(self, choice: Choice) -> None:
+        self.apply(choice.value)
+
+    @work(group="stickers")  # not exclusive: a second Enter queues behind the first
+    async def apply(self, value: tuple) -> None:
+        store = self.app.store
+        try:
+            if value[0] == "remove":
+                await store.remove_sticker(self.card_id, value[1])
+            else:
+                await store.add_sticker(self.card_id, value[1])
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+        highlighted = self.query_one(OptionList).highlighted
+        self.choices = await self.sticker_choices()
+        self.refilter()
+        if highlighted is not None and self.shown:
+            self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
+
+
+class HistoryScreen(PickerScreen):
+    """A card's or a board's latest actions, newest first, each as a sentence with when it happened; typing filters.
+    On a board's history, Enter on a row about a card that is loaded opens the card."""
+
+    def __init__(self, name: str, load: Callable[[], Awaitable[list[Action]]], *, on_card: bool) -> None:
+        self.subject = name
+        self.fetch = load
+        self.on_card = on_card
+        self.HINT = "" if on_card else "enter: open the card · {picker.close}: close"
+        super().__init__(f"History of “{with_emoji(name)}”", self.history_choices)
+
+    async def history_choices(self) -> list[Choice]:
+        from tui_trello.ui.bidi import visual
+
+        actions = await self.fetch()
+        self.query_one(".title", Label).update(Text.assemble(
+            "History of “", visual(with_emoji(self.subject)), f"”: the last {ACTIONS_LIMIT}"))
+        now = datetime.now(UTC)
+        return [Choice(render.action_summary(a, self.on_card), a,
+                       f"{when.stamp(a.date, now)} · {when.relative(a.date, now)}" if a.date else "")
+                for a in actions]
+
+    def choose(self, choice: Choice) -> None:
+        if self.on_card:
+            return
+        if not choice.value.card_id:
+            self.notify("That one isn't about a card")
+            return
+        if not self.app.store.find_card(choice.value.card_id):
+            self.notify("That card isn't on a loaded board")
+            return
+        self.dismiss(None)
+        self.app.open_card(choice.value.card_id)
+
+
 class ArchivedCardsScreen(PickerScreen):
     """A board's archived cards, most recently active first: Enter restores the highlighted one, and the picker stays
     open so several can be restored. With none, it says so and closes."""
@@ -734,13 +858,20 @@ class ArchivedCardsScreen(PickerScreen):
 
 class ChecklistPickerScreen(PickerScreen):
     """A card's checklist items: Enter ticks the highlighted one or unticks it, and the picker stays open so several
-    can be done; typing text that matches no item offers to add it to a checklist, or to start a new checklist."""
+    can be done; typing text that matches no item offers to add it to a checklist, or to start a new checklist.
+    ctrl+r opens a menu for the highlighted row: rename, due date, assignee, move or delete the item, and rename, move
+    or delete its checklist. A checklist with no items has a row of its own, so that it can be renamed or deleted."""
 
-    HINT = "enter: tick/untick · new text adds an item · {picker.close}: done"
+    HINT = "enter: tick/untick · new text adds an item · {popup.edit}: edit the row · {picker.close}: done"
+
+    BINDINGS = [Binding("ctrl+r", "row_menu", "Edit", show=False, id="popup.edit")]
+
+    DUE_HINT = "today, tomorrow, fri, +3, +2w, 3 dec, 2026-12-03; add 17:00 or 5pm for a time"
 
     def __init__(self, card_id: str) -> None:
         self.card_id = card_id
         self.checklists: list[Checklist] = []
+        self.members: dict[str, Member] = {}
         super().__init__("Checklist", self.item_choices)
 
     async def item_choices(self) -> list[Choice]:
@@ -749,16 +880,32 @@ class ChecklistPickerScreen(PickerScreen):
         store = self.app.store
         if card := store.find_card(self.card_id):
             self.query_one(".title", Label).update(Text.assemble("Checklist for “", visual(with_emoji(card.name)), "”"))
+            try:
+                self.members = {m.id: m for m in await store.members(card.board_id)}
+            except BackendError:
+                self.members = {}  # the rows go without initials
         self.checklists = await store.checklists(self.card_id)
         several = len(self.checklists) > 1
+        now = datetime.now(UTC)
         choices = []
         for checklist in self.checklists:
+            if not checklist.items:
+                choices.append(Choice(f"{checklist.name} (no items)", ("checklist", checklist), "",
+                                      Text("▸ ", style="dim"), search=checklist.name))
             for item in checklist.items:
                 text = markdown.inline(item.name)
-                choices.append(Choice(text.plain, ("toggle", item), with_emoji(checklist.name) if several else "",
+                hint = " ".join(part for part in (with_emoji(checklist.name) if several else "",
+                                                  self.item_hint(item, now)) if part)
+                choices.append(Choice(text.plain, ("toggle", item), hint,
                                       Text("☑ ", style="green") if item.checked else Text("☐ ", style="dim"), text,
                                       search=item.name))
         return choices
+
+    def item_hint(self, item, now: datetime) -> str:
+        """Who an item is assigned to (initials) and when it is due, as the card's badges say."""
+        member = self.members.get(item.member_id)
+        due = render.due_badge(item.due, item.checked, now).plain
+        return " ".join(part for part in (member.initials if member else "", due) if part)
 
     def extras(self, query: str) -> list[Choice]:
         name = query.strip()
@@ -769,7 +916,8 @@ class ChecklistPickerScreen(PickerScreen):
                 for checklist in self.checklists] + [Choice(f"new checklist “{name}”", ("new", name), marker=plus)]
 
     def choose(self, choice: Choice) -> None:
-        self.apply(choice.value)
+        if choice.value[0] != "checklist":  # an empty checklist's row has nothing to tick
+            self.apply(choice.value)
 
     @work(exclusive=True, group="checklist")
     async def apply(self, value: tuple) -> None:
@@ -791,22 +939,145 @@ class ChecklistPickerScreen(PickerScreen):
         if highlighted is not None and value[0] == "toggle" and self.shown:
             self.query_one(OptionList).highlighted = min(highlighted, len(self.shown) - 1)
 
+    # -- the row menu ---------------------------------------------------------------------------------------------
+
+    def current_row(self) -> tuple | None:
+        """("toggle", item) or ("checklist", checklist) for the highlighted row; None on one that is neither."""
+        highlighted = self.query_one(OptionList).highlighted
+        if highlighted is None or highlighted >= len(self.shown):
+            return None
+        value = self.shown[highlighted].value
+        return value if value[0] in ("toggle", "checklist") else None
+
+    def checklist_of(self, item_id: str) -> Checklist | None:
+        return next((c for c in self.checklists if any(i.id == item_id for i in c.items)), None)
+
+    @work(group="row_menu")
+    async def action_row_menu(self) -> None:
+        if not (row := self.current_row()):
+            return
+        if row[0] == "toggle":
+            item = row[1]
+            checklist = self.checklist_of(item.id)
+            choices = [Choice("Rename…", "rename"), Choice("Due date…", "due")]
+            if item.due:
+                choices.append(Choice("Clear the due date", "clear_due"))
+            choices += [Choice("Assign…", "assign"), Choice("Move up", "up"), Choice("Move down", "down"),
+                        Choice("Move to the top", "top"), Choice("Move to the bottom", "bottom"),
+                        Choice("Delete (asks first)", "delete")]
+            title = f"Item “{item.name}”"
+        else:
+            item, checklist = None, row[1]
+            choices, title = [], f"Checklist “{row[1].name}”"
+        if checklist:
+            choices += [Choice("Rename the checklist…", "list_rename")]
+            if len(self.checklists) > 1:
+                choices += [Choice("Move the checklist up", "list_up"), Choice("Move the checklist down", "list_down")]
+            choices.append(Choice("Delete the checklist (asks first)", "list_delete"))
+        verb = await self.app.push_screen_wait(PickerScreen(title, choices))
+        if verb is None or not checklist:
+            return
+        try:
+            await self.run_verb(verb, item, checklist)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+        await self.reload(item.id if item and verb != "delete" else None)
+
+    async def reload(self, keep_item: str | None) -> None:
+        options = self.query_one(OptionList)
+        highlighted = options.highlighted or 0
+        self.choices = await self.item_choices()
+        self.refilter()
+        row = next((n for n, c in enumerate(self.shown) if c.value[0] == "toggle" and c.value[1].id == keep_item), None)
+        if row is None and self.shown:
+            row = min(highlighted, len(self.shown) - 1)
+        options.highlighted = row
+
+    async def ask_name(self, title: str, current: str) -> str | None:
+        name = await self.app.push_screen_wait(TextPromptScreen(title, text=current))
+        name = " ".join((name or "").split())  # these names are one line
+        return name if name and name != current else None
+
+    async def run_verb(self, verb: str, item, checklist: Checklist) -> None:
+        store, card_id = self.app.store, self.card_id
+        if item is not None:
+            item = next((i for i in checklist.items if i.id == item.id), item)  # as it is now
+        if verb == "rename":
+            if name := await self.ask_name(f"Rename the item “{item.name}”", item.name):
+                await store.rename_check_item(card_id, item, name)
+        elif verb == "due":
+            await self.ask_due(item)
+        elif verb == "clear_due":
+            await store.set_check_item_due(card_id, item, None)
+            self.notify("Due date cleared")
+        elif verb == "assign":
+            await self.ask_member(item)
+        elif verb in ("up", "down", "top", "bottom"):
+            if await store.move_check_item(card_id, item, verb) is None:
+                self.notify(f"Already at the {'top' if verb in ('up', 'top') else 'bottom'}")
+        elif verb == "delete":
+            message = "It can't be brought back."
+            if await self.app.push_screen_wait(ConfirmScreen(f"Delete the item “{item.name}”?", message, "delete")):
+                await store.delete_check_item(card_id, item)
+        elif verb == "list_rename":
+            if name := await self.ask_name(f"Rename the checklist “{checklist.name}”", checklist.name):
+                await store.rename_checklist(card_id, checklist, name)
+        elif verb in ("list_up", "list_down"):
+            if await store.move_checklist(card_id, checklist, verb.removeprefix("list_")) is None:
+                self.notify(f"Already the {'first' if verb == 'list_up' else 'last'} checklist")
+        elif verb == "list_delete":
+            count = len(checklist.items)
+            message = f"Its {count} item{'s' if count != 1 else ''} go with it." if count else "It has no items."
+            if await self.app.push_screen_wait(ConfirmScreen(f"Delete the checklist “{checklist.name}”?", message,
+                                                             "delete")):
+                await store.delete_checklist(card_id, checklist)
+
+    async def ask_due(self, item) -> None:
+        text = await self.app.push_screen_wait(TextPromptScreen(
+            f"Due date of “{item.name}”", text=when.editable(item.due) if item.due else "", hint=self.DUE_HINT))
+        if text is None:
+            return
+        try:
+            moment = when.parse_when(text, datetime.now().astimezone())
+        except ValueError:
+            self.notify(f"Couldn't read “{text}” as a date: try fri, 3 dec or 2026-12-03", severity="warning",
+                        markup=False)
+            return
+        await self.app.store.set_check_item_due(self.card_id, item, moment)
+        self.notify(f"Due {moment:%a %d %b %H:%M}")
+
+    async def ask_member(self, item) -> None:
+        members = sorted(self.members.values(), key=lambda m: (m.full_name or m.username).lower())
+        choices = [Choice(m.full_name or m.username, m.id, "✓" if m.id == item.member_id else "",
+                          Text(f"{m.initials} ", style="cyan"), search=m.username) for m in members]
+        if item.member_id:
+            choices.append(Choice("Nobody", ""))
+        member_id = await self.app.push_screen_wait(PickerScreen(f"Assign “{item.name}” to…", choices))
+        if member_id is None or member_id == item.member_id:
+            return
+        await self.app.store.set_check_item_member(self.card_id, item, member_id or None)
+
 
 class AttachmentPickerScreen(PickerScreen):
     """A card's attachments. Enter opens the highlighted one in the web browser: a link, or an upload, which
-    trello.com serves to the logged-in browser. ctrl+s can't save an upload (Trello refuses downloads with the OAuth
-    login), so it says to open it in the browser instead; ctrl+y copies the link. "attach a file" browses for one
-    to upload; typing or pasting a URL offers to attach it as a link."""
+    trello.com serves to the logged-in browser. ctrl+s saves an upload to a file (asking where, and before replacing
+    one); if Trello refuses the app's login the file, it says to open it in the browser instead, and goes on saying
+    so for the session without asking again. ctrl+r opens a menu for the highlighted one: rename, delete, save.
+    ctrl+y copies the link. "attach a file" browses for one to upload; typing or pasting a URL offers to attach it as
+    a link."""
 
-    HINT = ("enter: open in the browser (save files from there) · {popup.copy_link}: copy link · "
-            "paste a URL to attach it")
+    HINT = ("enter: open in the browser · {attachments.save}: save the file · {popup.edit}: edit · "
+            "{popup.copy_link}: copy link · paste a URL to attach it")
     SAVE_IN_BROWSER = ("Trello doesn't let apps save uploaded files with the OAuth login (tui-trello login). "
                        "Press enter to open it in your web browser and save it from there.")
 
     BINDINGS = [
         Binding("ctrl+s", "save", "Save", show=False, id="attachments.save"),
+        Binding("ctrl+r", "row_menu", "Edit", show=False, id="popup.edit"),
         Binding("ctrl+y", "copy_link", "Copy link", show=False, id="popup.copy_link"),
     ]
+
+    last_dir: Path | None = None  # the folder of the last save this session
 
     def __init__(self, card_id: str, target: str = "") -> None:
         """`target` is the id of the attachment to start on."""
@@ -871,13 +1142,75 @@ class AttachmentPickerScreen(PickerScreen):
         self.choices = await self.attachment_choices()
         self.refilter()
 
-    def action_save(self) -> None:
-        if not (attachment := self.highlighted()):
-            return
+    @work(group="save_file")
+    async def action_save(self) -> None:
+        if attachment := self.highlighted():
+            await self.save_file(attachment)
+
+    def say_save_in_browser(self, attachment: Attachment) -> None:
+        self.notify(self.SAVE_IN_BROWSER, title=f"Can't save {attachment.name}", severity="warning", timeout=10)
+
+    async def save_file(self, attachment: Attachment) -> None:
+        """Ask where to save the upload, and save it there."""
+        store = self.app.store
         if not attachment.is_upload:
             self.notify("That's a link, not a file: enter opens it")
             return
-        self.notify(self.SAVE_IN_BROWSER, title=f"Can't save {attachment.name}", severity="warning", timeout=10)
+        if store.downloads_refused:  # Trello said no earlier this session: don't ask again
+            self.say_save_in_browser(attachment)
+            return
+        file_name = attachment.file_name or attachment.name
+        text = await self.app.push_screen_wait(TextPromptScreen(
+            f"Save {attachment.name} as", text=shown_path(default_download_path(file_name))))
+        if text is None:
+            return
+        dest = Path(text).expanduser()
+        dest = dest if dest.is_absolute() else Path.cwd() / dest
+        if dest.is_dir():  # a folder: the file goes in it, under its own name
+            dest = dest / Path(file_name).name
+        if not dest.parent.is_dir():
+            self.notify(f"No folder {shown_path(dest.parent)}", severity="error", markup=False)
+            return
+        if dest.exists() and not await self.app.push_screen_wait(
+                ConfirmScreen(f"Replace {dest.name}?", f"{shown_path(dest)} exists already.", "replace")):
+            return
+        try:
+            await store.download_attachment(self.card_id, attachment, dest)
+        except DownloadRefused:
+            self.say_save_in_browser(attachment)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+        else:
+            AttachmentPickerScreen.last_dir = dest.parent
+            self.notify(f"Saved to {shown_path(dest)}", markup=False)
+
+    @work(group="row_menu")
+    async def action_row_menu(self) -> None:
+        if not (attachment := self.highlighted()):
+            return
+        choices = [Choice("Rename…", "rename"), Choice("Delete (asks first)", "delete")]
+        if attachment.is_upload:
+            choices.append(Choice("Save to a file…", "save"))
+        verb = await self.app.push_screen_wait(PickerScreen(f"Attachment “{attachment.name}”", choices))
+        store = self.app.store
+        try:
+            if verb == "rename":
+                name = await self.app.push_screen_wait(TextPromptScreen(f"Rename “{attachment.name}”",
+                                                                        text=attachment.name))
+                name = " ".join((name or "").split())
+                if name and name != attachment.name:
+                    await store.rename_attachment(self.card_id, attachment, name)
+            elif verb == "delete":
+                if await self.app.push_screen_wait(ConfirmScreen(
+                        f"Delete “{attachment.name}”?", "It is removed from the card on Trello.", "delete")):
+                    await store.delete_attachment(self.card_id, attachment)
+                    self.notify(f"Deleted {attachment.name}", markup=False)
+            elif verb == "save":
+                await self.save_file(attachment)
+        except BackendError as exc:
+            self.notify(str(exc), severity="error", markup=False)
+        self.choices = await self.attachment_choices()
+        self.refilter()
 
     def action_copy_link(self) -> None:
         if attachment := self.highlighted():
@@ -943,6 +1276,21 @@ class LinkPickerScreen(PickerScreen[str]):
             self.notify(url, title="Copied the link", markup=False)
 
 
+def shown_path(path: Path) -> str:
+    """The path as the user would write it: `~` for their home folder."""
+    home = str(Path.home())
+    text = str(path)
+    return "~" + text[len(home):] if text == home or text.startswith(home + "/") else text
+
+
+def default_download_path(file_name: str) -> Path:
+    """Where to offer to save a file: in the folder of the last save this session, else `~/Downloads` if there is
+    one, else the working directory."""
+    downloads = Path.home() / "Downloads"
+    folder = AttachmentPickerScreen.last_dir or (downloads if downloads.is_dir() else Path.cwd())
+    return folder / (Path(file_name).name or "download")
+
+
 def attachment_marker(attachment: Attachment) -> Text:
     return Text("📎 " if attachment.is_upload else "🔗 ")
 
@@ -951,8 +1299,8 @@ def attachment_hint(attachment: Attachment) -> str:
     """An upload's size and date; a link's site."""
     if not attachment.is_upload:
         return re.sub(r"^https?://(www\.)?([^/]+).*", r"\2", attachment.url)
-    when = f"{attachment.date:%d %b %Y}" if attachment.date else ""
-    return " · ".join(part for part in (human_size(attachment.size) if attachment.size else "", when) if part)
+    added = when.stamp(attachment.date, datetime.now(UTC)) if attachment.date else ""
+    return " · ".join(part for part in (human_size(attachment.size) if attachment.size else "", added) if part)
 
 
 class FilePickerScreen(PickerScreen):

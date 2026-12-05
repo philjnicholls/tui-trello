@@ -1,6 +1,6 @@
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -29,6 +29,8 @@ PAYLOADS = {
     "/1/cards/c1/checklists": [{"id": "cl1", "name": "Tasks", "pos": 1, "checkItems": [
         {"id": "i1", "name": "Write it", "state": "incomplete", "pos": 1}]}],
     "/1/cards/c1/checkItem/i1": {"id": "i1", "name": "Write it", "state": "complete", "pos": 1},
+    "/1/labels/lb1": {"id": "lb1", "name": "defect", "color": "sky"},
+    "/1/checklists/cl1": {"id": "cl1", "name": "Renamed", "pos": 3},
     "/1/checklists/cl1/checkItems": {"id": "i2", "name": "Test it", "state": "incomplete", "pos": 2},
     "/1/cards/c1/actions": [
         {"id": "a1", "type": "commentCard", "date": "2026-11-18T09:00:00.000Z", "data": {"text": "Ship it?"},
@@ -103,7 +105,7 @@ async def test_checklists() -> None:
     requests: list[httpx.Request] = []
     backend = make_backend(requests)
     [checklist] = await backend.checklists("c1")
-    assert requests[-1].url.params["checkItem_fields"] == "name,state,pos"
+    assert requests[-1].url.params["checkItem_fields"] == "name,state,pos,due,idMember"
     ticked = await backend.set_check_item("c1", checklist.items[0], True)
     assert ticked.checked
     assert (requests[-1].method, requests[-1].url.params["state"]) == ("PUT", "complete")
@@ -633,3 +635,156 @@ async def test_boards_come_starred_first_then_by_name() -> None:
         {"id": "b1", "name": "beta"}, {"id": "b2", "name": "Zed", "starred": True},
         {"id": "b3", "name": "Alpha"}]})
     assert [b.name for b in await backend.boards()] == ["Zed", "Alpha", "beta"]
+
+
+async def test_update_a_check_item_sends_a_json_body_and_a_null_clears() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    [checklist] = await backend.checklists("c1")
+    item = checklist.items[0]
+    due = datetime(2026, 12, 5, 9, 0, tzinfo=UTC)
+    await backend.update_check_item("c1", item, name="Write more", pos="top", due=due, member_id="m1")
+    request = requests[-1]
+    assert (request.method, request.url.path) == ("PUT", "/1/cards/c1/checkItem/i1")
+    assert json.loads(request.content) == {"name": "Write more", "pos": "top", "due": "2026-12-05T09:00:00.000Z",
+                                           "idMember": "m1"}
+    await backend.update_check_item("c1", item, due=None, member_id=None, pos="2.5")
+    assert json.loads(requests[-1].content) == {"pos": 2.5, "due": None, "idMember": None}
+    await backend.update_check_item("c1", item, name="Only the name")
+    assert json.loads(requests[-1].content) == {"name": "Only the name"}
+
+
+async def test_the_check_item_due_date_refused_names_the_paid_workspace() -> None:
+    backend = make_backend([], status=400)
+    [checklist] = await make_backend([]).checklists("c1")
+    with pytest.raises(BackendError, match="paid workspace"):
+        await backend.update_check_item("c1", checklist.items[0], due=datetime(2026, 12, 5, tzinfo=UTC))
+    with pytest.raises(BackendError, match="Trello returned 400"):  # a rename isn't blamed on the plan
+        await backend.update_check_item("c1", checklist.items[0], name="x")
+
+
+async def test_delete_a_check_item_and_a_checklist() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    await backend.delete_check_item("c1", "i1")
+    assert (requests[-1].method, requests[-1].url.path) == ("DELETE", "/1/cards/c1/checkItem/i1")
+    await backend.delete_checklist("cl1")
+    assert (requests[-1].method, requests[-1].url.path) == ("DELETE", "/1/checklists/cl1")
+
+
+async def test_update_a_checklist_keeps_its_items_when_the_reply_has_none() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    [checklist] = await backend.checklists("c1")
+    updated = await backend.update_checklist(checklist, name="Renamed", pos="bottom")
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/checklists/cl1")
+    assert json.loads(requests[-1].content) == {"name": "Renamed", "pos": "bottom"}
+    assert updated.name == "Renamed" and updated.items == checklist.items
+
+
+async def test_delete_an_attachment() -> None:
+    requests: list[httpx.Request] = []
+    await make_backend(requests).delete_attachment("c1", "at1")
+    assert (requests[-1].method, requests[-1].url.path) == ("DELETE", "/1/cards/c1/attachments/at1")
+
+
+async def test_rename_an_attachment_and_a_refusal_says_trello_doesnt_allow_it() -> None:
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    [attachment] = await backend.attachments("c1")
+    renamed = await backend.rename_attachment("c1", attachment, "better.txt")
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/cards/c1/attachments/at1")
+    assert json.loads(requests[-1].content) == {"name": "better.txt"}
+    assert renamed.name == "better.txt" and renamed.is_upload  # the reply had no attachment in it: the old, renamed
+    for status in (400, 404, 405):
+        refusing = make_backend([], status=status)
+        with pytest.raises(BackendError, match="Trello doesn't let apps rename attachments"):
+            await refusing.rename_attachment("c1", attachment, "better.txt")
+    with pytest.raises(BackendError, match="Trello returned 500"):
+        await make_backend([], status=500).rename_attachment("c1", attachment, "x")
+
+
+def download_backend(requests: list[httpx.Request], status: int = 200, content: bytes = b"hello") -> TrelloBackend:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, content=content)
+
+    return TrelloBackend(bearer_auth(), transport=httpx.MockTransport(handler))
+
+
+async def test_a_download_goes_to_the_api_host_with_the_bearer_token(tmp_path) -> None:
+    requests: list[httpx.Request] = []
+    backend = download_backend(requests)
+    attachment = await fetch_attachment(backend)
+    dest = tmp_path / "saved.txt"
+    await backend.download_attachment("c1", attachment, dest)
+    request = requests[-1]
+    assert str(request.url) == "https://api.trello.com/1/cards/c1/attachments/at1/download/my%20notes.txt"
+    assert request.headers["authorization"] == "Bearer ACCESS"  # never the attachment's own host
+    assert dest.read_bytes() == b"hello" and [p.name for p in tmp_path.iterdir()] == ["saved.txt"]
+
+
+async def fetch_attachment(backend: TrelloBackend):
+    from tui_trello.models import Attachment
+
+    return Attachment("at1", "my notes.txt", "https://elsewhere.example/notes", is_upload=True,
+                      file_name="my notes.txt")
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_refused_download_raises_download_refused_and_leaves_no_file(tmp_path, status) -> None:
+    from tui_trello.backend import DownloadRefused
+
+    backend = download_backend([], status=status)
+    dest = tmp_path / "saved.txt"
+    with pytest.raises(DownloadRefused):
+        await backend.download_attachment("c1", await fetch_attachment(backend), dest)
+    assert list(tmp_path.iterdir()) == []  # neither the file nor its part file
+
+
+async def test_a_failed_download_leaves_no_partial_file(tmp_path) -> None:
+    dest = tmp_path / "saved.txt"
+    backend = download_backend([], status=500)
+    with pytest.raises(BackendError, match="500"):
+        await backend.download_attachment("c1", await fetch_attachment(backend), dest)
+    assert list(tmp_path.iterdir()) == []
+
+    def breaks_midway(request: httpx.Request) -> httpx.Response:
+        async def body():
+            yield b"hel"
+            raise httpx.ReadError("connection lost")
+
+        return httpx.Response(200, content=body())
+
+    broken = TrelloBackend(bearer_auth(), transport=httpx.MockTransport(breaks_midway))
+    with pytest.raises(BackendError, match="Could not reach Trello"):
+        await broken.download_attachment("c1", await fetch_attachment(broken), dest)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_download_that_cant_be_written_is_an_error(tmp_path) -> None:
+    backend = download_backend([])
+    with pytest.raises(BackendError, match="Could not write"):
+        await backend.download_attachment("c1", await fetch_attachment(backend), tmp_path / "nowhere" / "x.txt")
+
+
+async def test_update_a_label_sends_a_json_body_and_a_null_colour_clears() -> None:
+    from tui_trello.models import Label
+
+    requests: list[httpx.Request] = []
+    backend = make_backend(requests)
+    label = Label("lb1", "bug", "red")
+    updated = await backend.update_label(label, name="defect", color="sky")
+    assert (requests[-1].method, requests[-1].url.path) == ("PUT", "/1/labels/lb1")
+    assert json.loads(requests[-1].content) == {"name": "defect", "color": "sky"}
+    assert (updated.name, updated.color) == ("defect", "sky")  # what Trello answered
+    await backend.update_label(label, color=None)
+    assert json.loads(requests[-1].content) == {"color": None}
+    await backend.update_label(label, name="only")
+    assert json.loads(requests[-1].content) == {"name": "only"}
+
+
+async def test_delete_a_label() -> None:
+    requests: list[httpx.Request] = []
+    await make_backend(requests).delete_label("lb1")
+    assert (requests[-1].method, requests[-1].url.path) == ("DELETE", "/1/labels/lb1")

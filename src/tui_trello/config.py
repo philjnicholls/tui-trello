@@ -12,6 +12,7 @@ enabled = true               # false: make no request to GitHub for news
 [ui]
 layout = "browser"           # browser, triage, mywork or notifications
 transparent = true           # draw on the terminal's own background (and its transparency); false paints the theme's
+arabic_shaping = true        # join Arabic letters in the app; false for a font without the joined forms
 
 [notifications]
 interval = 60                # check Trello for new notifications every this many seconds; 0 turns checking off
@@ -68,18 +69,21 @@ class Settings:
     default_board: str | None = None
     layout: str = "browser"
     transparent: bool = True
+    arabic_shaping: bool = True  # join Arabic letters before reordering them (ui/arabic.py); `[ui] arabic_shaping`
     notify_interval: int = 60
     desktop_notifications: bool = True
     remote: bool = True  # fetch the newsfeed from GitHub (tui_trello/remote.py); `[remote] enabled`, or `--no-remote`
     keys: dict[str, object] = field(default_factory=dict)  # `[keys]`, flattened to dotted ids; checked by ui/keymap.py
     warnings: list[str] = field(default_factory=list)  # problems with the file that didn't stop it being read
     retired: list[str] = field(default_factory=list)  # the part of `warnings` about settings that do nothing now
+    key_warnings: list[str] = field(default_factory=list)  # the part of `warnings` about `[keys]` not being a table
 
     @classmethod
     def load(cls, path: Path | None = None) -> Settings:
         path = path or config_path()
         data = tomllib.loads(path.read_text()) if path.exists() else {}
         warnings: list[str] = []
+        key_warnings: list[str] = []
         trello, ui = _table(data, "trello", warnings), _table(data, "ui", warnings)
         notifications = _table(data, "notifications", warnings)
         remote = _table(data, "remote", warnings, "fetching from GitHub is off", {"enabled": False})
@@ -90,8 +94,9 @@ class Settings:
             transparent=bool(ui.get("transparent", True)),
             notify_interval=int(notifications.get("interval", 60)),
             desktop_notifications=bool(notifications.get("desktop", True)),
-            keys=flatten_keys(_table(data, "keys", warnings)),
+            keys=flatten_keys(_table(data, "keys", key_warnings)),
             warnings=warnings,
+            key_warnings=key_warnings,
         )
         for key in RETIRED_KEYS:
             if key in trello:
@@ -102,6 +107,12 @@ class Settings:
                 settings.retired.append(f"{name} is set but no longer used: tui-trello logs in with "
                                         "`tui-trello login` only. Unset it.")
         warnings.extend(settings.retired)
+        warnings.extend(key_warnings)
+        match ui.get("arabic_shaping", True):
+            case bool() as shaping:
+                settings.arabic_shaping = shaping
+            case other:
+                warnings.append(f"[ui] arabic_shaping must be true or false, not {other!r}; it stays on")
         match remote.get("enabled", True):
             case bool() as enabled:
                 settings.remote = enabled

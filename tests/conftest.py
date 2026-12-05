@@ -16,6 +16,22 @@ def state_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def forget_last_save_folder(monkeypatch):
+    """The folder an attachment was last saved in is remembered for the session: not from one test to the next."""
+    from tui_trello.ui.screens.picker import AttachmentPickerScreen
+
+    monkeypatch.setattr(AttachmentPickerScreen, "last_dir", None)
+
+
+@pytest.fixture
+def unshaped(monkeypatch):
+    """No Arabic shaping (ui/bidi.py): for a test of layout and reordering, which compares the raw letters."""
+    from tui_trello.ui import bidi
+
+    monkeypatch.setattr(bidi, "SHAPING", False)
+
+
+@pytest.fixture(autouse=True)
 def no_browser(monkeypatch):
     """No test opens a real browser tab; one that opens a URL without patching webbrowser.open itself fails."""
     opened: list[str] = []

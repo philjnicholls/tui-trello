@@ -1,16 +1,20 @@
-"""Arabic letters in their joined shapes, for the screenshots: `shape("مرحبا")`.
+"""Arabic letters in their joined shapes: `shape("مرحبا")`.
 
-Terminals draw joined Arabic themselves, but an SVG screenshot holds one `<text>` element per character, and a letter
-alone in its element is drawn in its isolated form. So the screenshot script turns each Arabic letter into the
-character for the shape it takes in its word (Arabic Presentation Forms-B, U+FE70 to U+FEFF), one character for one,
-with no ligatures: a lam before an alef stays two characters, each keeping its cell. The app never does this:
-it leaves joining to the terminal (see "Known limitation" in the README for terminals that shape on their own).
+Arabic letters join: most take one of four shapes (isolated, initial, medial, final) from their neighbours. Terminals
+that shape on their own (VTE's default, Konsole, mlterm) join the letters they are given in the order they are given,
+but `ui/bidi.py` hands them text already in display order, so each letter would be joined to the wrong neighbour.
+So the app shapes the letters itself, in reading order and before reordering: each letter becomes the character for the
+shape it takes in its word (Arabic Presentation Forms-B, U+FE70 to U+FEFF; Forms-A, U+FB50 and up, for the letters of
+Persian and Urdu), one character for one, with no ligatures: a lam before an alef stays two characters, each keeping its
+cell. A shaping terminal leaves a presentation form alone, and one that doesn't shape still shows the joined form if its
+font has the glyph; `[ui] arabic_shaping = false` turns this off for a font that hasn't. An SVG screenshot needs it for
+the same reason: it holds one `<text>` element per character.
 """
 
 import unicodedata
 from functools import cache
 
-FIRST, LAST = "ء", "ي"  # the Arabic letters, hamza to yeh
+FIRST, LAST = "ء", "ۓ"  # the Arabic letters, hamza to yeh barree with hamza (Persian, Urdu and the rest included)
 TATWEEL = "ـ"  # the letter-stretching stroke: it joins both sides and is not drawn in another shape
 
 
@@ -24,7 +28,9 @@ def form(letter: str, which: str) -> str | None:
 
 
 def is_letter(char: str) -> bool:
-    return FIRST <= char <= LAST and char != TATWEEL
+    # not the digits, the signs or the tatweel; a letter with no presentation form (Pashto, Sindhi) joins nothing,
+    # because joins_next and joins_prev look for its initial and final forms
+    return FIRST <= char <= LAST and unicodedata.category(char) == "Lo"
 
 
 def joins_next(char: str) -> bool:

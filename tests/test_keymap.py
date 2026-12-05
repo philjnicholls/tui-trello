@@ -268,9 +268,9 @@ def test_keyless_command() -> None:
     default = KeyMap.default()
     assert default.entries["card.due_complete"].keys == []
     assert default.fill("{card.due_complete}") == ":card.due_complete"
-    keyed = KeyMap.build({"card.due_complete": "V"})
-    assert keyed.warnings == [] and keyed.textual == {"card.due_complete": "V"}
-    assert keyed.fill("{card.due_complete}") == "V"
+    keyed = KeyMap.build({"card.due_complete": "Z"})
+    assert keyed.warnings == [] and keyed.textual == {"card.due_complete": "Z"}
+    assert keyed.fill("{card.due_complete}") == "Z"
     clash = KeyMap.build({"card.due_complete": "m"})
     assert len(clash.warnings) == 1 and 'm already does "Move the card to another list' in clash.warnings[0]
     assert "card.due_complete keeps no key" in clash.warnings[0]
@@ -281,9 +281,9 @@ def test_listing_and_table_show_a_keyless_command() -> None:
     comment = [line for line in KeyMap.default().listing().splitlines() if "card.due_complete" in line]
     assert len(comment) == 1 and comment[0].startswith('# card.due_complete = ""')
     assert "(no default key; uncomment and put a key in the quotes, or run :card.due_complete)" in comment[0]
-    line = [line for line in KeyMap.build({"card.due_complete": "V"}).listing().splitlines()
+    line = [line for line in KeyMap.build({"card.due_complete": "Z"}).listing().splitlines()
             if "card.due_complete" in line]
-    assert line[0].startswith('card.due_complete = "V"') and "(default: none)" in line[0]
+    assert line[0].startswith('card.due_complete = "Z"') and "(default: none)" in line[0]
     row = [row for row in keymap.markdown_table().splitlines() if "`card.due_complete`" in row]
     assert "`none`" in row[0]
 
@@ -306,13 +306,13 @@ def test_commands_for_a_screen() -> None:
 
 
 async def test_overriding_a_keyless_command_binds_its_key() -> None:
-    app = TrelloApp(DemoBackend(), Settings(default_board="b-product", keys={"card.due_complete": "V"}))
+    app = TrelloApp(DemoBackend(), Settings(default_board="b-product", keys={"card.due_complete": "Z"}))
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
         await pilot.press("l")
         card = app.screen.current_card()
         app.store._replace(dataclasses.replace(card, due=datetime.now(UTC) + timedelta(days=3)))
-        await pilot.press("V")
+        await pilot.press("Z")
         await pilot.pause()
         await pilot.pause()
         card = app.screen.current_card()
@@ -324,10 +324,10 @@ def test_a_keyless_line_of_the_listing_works_once_uncommented_and_given_a_key() 
 
     line = next(line for line in KeyMap.default().listing().splitlines() if line.startswith("# card.due_complete"))
     assert "uncomment and put a key in the quotes" in line
-    filled = line.removeprefix("# ").replace('""', '"V"', 1)
+    filled = line.removeprefix("# ").replace('""', '"Z"', 1)
     keys = config.flatten_keys(tomllib.loads("[keys]\n" + filled)["keys"])
     keymap_ = KeyMap.build(keys)
-    assert keymap_.warnings == [] and keymap_.fill("{card.due_complete}") == "V"
+    assert keymap_.warnings == [] and keymap_.fill("{card.due_complete}") == "Z"
     refused = KeyMap.build(config.flatten_keys(tomllib.loads("[keys]\n" + line.removeprefix("# "))["keys"]))
     assert refused.warnings  # as printed, with no key in the quotes, it is not accepted
 

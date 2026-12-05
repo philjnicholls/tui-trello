@@ -19,7 +19,9 @@ are not clickable, and toasts are never read as markup.
 - A background worker checks after the first screen is up, at most once an hour (`CHECK_AFTER`), and every six hours
   while the app stays open (`RECHECK_EVERY`). The app starts exactly as fast as without it.
 - A GET with `If-None-Match` and the cached ETag, so an unchanged file costs a `304`. The ETag is sent only if it is
-  printable ASCII, and a failed fetch forgets it, so a damaged cache can't block refreshes for good. No cookies, no
+  printable ASCII. A fetch that got an answer it couldn't use (a refusal, an invalid or oversized file, a protocol or
+  decoding error) forgets it, so a damaged cache can't block refreshes for good; one that got no answer at all (couldn't
+  connect, timed out) keeps it, as it says nothing about the cached copy. No cookies, no
   identifiers, no version: just `User-Agent: tui-trello`. A 3 second timeout per request, 6 seconds for the whole
   refresh. Redirects are not followed.
 - A body over 64 KiB or one that isn't UTF-8: the file is discarded. Offline, a 404 (the repository private or

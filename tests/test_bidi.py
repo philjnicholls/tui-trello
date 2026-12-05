@@ -1,9 +1,23 @@
+import unicodedata
+
 import pytest
 from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
 
+from tui_trello.ui import arabic, bidi
 from tui_trello.ui.bidi import BidiText, base_is_rtl, fit, has_rtl, visual
+
+
+@pytest.fixture(autouse=True)
+def unshaped(monkeypatch):
+    """These tests are about reordering: the raw letters, in display order. Shaping has tests of its own below."""
+    monkeypatch.setattr(bidi, "SHAPING", False)
+
+
+@pytest.fixture
+def shaped(monkeypatch):
+    monkeypatch.setattr(bidi, "SHAPING", True)
 
 
 @pytest.mark.parametrize(("logical", "display"), [
@@ -108,3 +122,57 @@ def test_visual_keeps_harakat_on_its_letter() -> None:
 
 def test_harakat_take_no_cells() -> None:
     assert cell_len("كَتَبَ") == 3
+
+
+def is_presentation_form(char: str) -> bool:
+    return 0xFE70 <= ord(char) <= 0xFEFF
+
+
+def arabic_letters(text: str) -> list[str]:
+    return [char for char in text if unicodedata.bidirectional(char) == "AL"]
+
+
+def test_visual_shapes_before_it_reorders(shaped) -> None:
+    word = "مرحبا"
+    assert visual(word).plain == arabic.shape(word)[::-1]  # the joined forms, in display order
+    assert visual(word).plain != word[::-1]
+    assert visual(f"Fix {word} now").plain == f"Fix {arabic.shape(word)[::-1]} now"
+
+
+def test_visual_with_shaping_off_is_the_raw_letters_reversed() -> None:
+    bidi.set_shaping(False)
+    assert visual("مرحبا").plain == "ابحرم"
+    bidi.set_shaping(True)
+    assert visual("مرحبا").plain == "\ufe8e\ufe92\ufea3\ufeae\ufee3"  # the shaped letters, reversed
+
+
+def test_shaping_keeps_styles(shaped) -> None:
+    text = Text.assemble(("مرحبا", "bold"), " ", ("عالم", "italic"))
+    result = visual(text)
+    assert result.plain == arabic.shape("مرحبا عالم")[::-1]
+    assert str(result.get_style_at_offset(Console(), 0)) == "italic"
+    assert str(result.get_style_at_offset(Console(), 5)) == "bold"
+
+
+def test_a_cut_line_ends_in_a_final_form(shaped) -> None:
+    line = fit("مرحبا بالعالم", 11)  # cut after the ain: "مرحبا بالع…"
+    assert line.plain.startswith("…") and cell_len(line.plain) == 11  # the logical end is the left of the line
+    kept = arabic_letters(line.plain)[::-1]  # in reading order
+    assert all(is_presentation_form(char) for char in kept)
+    assert unicodedata.name(kept[-1]) == "ARABIC LETTER AIN FINAL FORM"  # nothing joins it after the cut
+
+
+def test_a_terminal_that_shapes_itself_finds_nothing_left_to_join(shaped) -> None:
+    shown = visual("مرحبا بالعالم").plain
+    assert all(is_presentation_form(char) for char in arabic_letters(shown))
+    assert cell_len(shown) == cell_len("مرحبا بالعالم")  # one cell for one: layout is untouched
+
+
+def test_bidi_text_shapes_each_wrapped_line(shaped) -> None:
+    console = Console(width=7)
+    with console.capture() as captured:
+        console.print(BidiText("مرحبا بالعالم"))
+    letters = arabic_letters(captured.get())
+    assert letters and all(is_presentation_form(char) for char in letters)
+    first = captured.get().splitlines()[0].strip()
+    assert first == arabic.shape("مرحبا")[::-1]  # the word ends where the line does: its last letter is final

@@ -31,6 +31,16 @@ from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
 from rich.text import Text
 
+from tui_trello.ui import arabic
+
+SHAPING = True  # join Arabic letters before reordering them (`[ui] arabic_shaping`); see ui/arabic.py
+
+
+def set_shaping(enabled: bool) -> None:
+    global SHAPING
+    SHAPING = enabled
+
+
 ENTER_EXPLICIT_MODE = "\x1b[8l"  # BDSM reset: the terminal must not reorder
 LEAVE_EXPLICIT_MODE = "\x1b[8h"  # back to the terminal's default, implicit mode
 
@@ -249,6 +259,8 @@ def visual(text: Text | str, rtl: bool | None = None, console: Console | None = 
         return text
     if rtl is None:
         rtl = base_is_rtl(plain)
+    if SHAPING:
+        plain = arabic.shape(plain)  # one character for one: the offsets, and so the styles, still line up
     console = console or _CONSOLE
     mirrored = _odd_levels(plain, rtl)
     result = Text(style=text.style, end="", no_wrap=True)

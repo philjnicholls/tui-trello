@@ -87,6 +87,9 @@ def trello_backend(settings: Settings):
     if credentials is None:
         for warning in settings.retired:  # so a user with an old token learns why they are asked to log in (CR41)
             print(warning, file=sys.stderr)
+        # Said once: the app's start-up toast shows `settings.warnings`, which would say them again.
+        settings.warnings = [w for w in settings.warnings if w not in settings.retired]
+        settings.retired = []
         print(RETIRED_LOGIN if retired_login() else "Not logged in to Trello yet.")
         if cmd_login(settings):
             sys.exit(1)
@@ -125,7 +128,7 @@ def cmd_keys(settings: Settings) -> int:
 
     keymap = KeyMap.build(settings.keys)
     print(keymap.listing(), end="")
-    problems = [w for w in settings.warnings if w.startswith("[keys]")] + keymap.warnings
+    problems = settings.key_warnings + keymap.warnings
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

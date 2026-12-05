@@ -141,3 +141,19 @@ def test_work_snapshot_remove_board() -> None:
                         {"l1": CardList("l1", "To do", "b1"), "l2": CardList("l2", "To do", "b2")})
     work.remove_board("b1")
     assert list(work.boards) == ["b2"] and list(work.lists) == ["l2"] and [c.id for c in work.cards] == ["c2"]
+
+
+def test_what_the_new_features_read_from_trellos_json() -> None:
+    from tui_trello.models import Board, CardList
+
+    item = CheckItem.from_api({"id": "i", "name": "Ship", "state": "complete", "pos": 3,
+                               "due": "2026-12-05T09:00:00.000Z", "idMember": "m1"})
+    assert item.due == datetime(2026, 12, 5, 9, 0, tzinfo=UTC) and item.member_id == "m1" and item.checked
+    assert CheckItem.from_api({"id": "i"}).due is None and CheckItem.from_api({"id": "i"}).member_id == ""
+    assert Board.from_api({"id": "b", "name": "n", "subscribed": True}).subscribed
+    assert not Board.from_api({"id": "b", "name": "n"}).subscribed
+    assert CardList.from_api({"id": "l", "name": "n", "subscribed": True}).subscribed
+    card = Card.from_api({"id": "c", "name": "n", "idList": "l", "badges": {"votes": 4, "viewingMemberVoted": True}})
+    assert (card.votes, card.voted) == (4, True)
+    assert (Card.from_api({"id": "c", "name": "n", "idList": "l"}).votes, Card.from_api(
+        {"id": "c", "name": "n", "idList": "l"}).voted) == (0, False)

@@ -3,30 +3,17 @@
 Ordered by how much each item helps users: earlier sprints fill gaps people hit every day; later ones are polish,
 rarer workflows and internal tidying.
 
-## Sprint 3: finishing half-done features
+## Needs a real Trello login
 
-Things that can be created but not then fixed or removed, plus the data-loss and noise bugs users notice.
+Built and tested against the demo and a fake Trello server; what the real service answers can't be checked from a
+development machine. Try each on a real board:
 
-* feat rename, delete and reorder checklists and checklist items; set an item's due date and assignee
-* feat delete and rename attachments
-* feat save uploaded attachments again under OAuth (ctrl+s only explains for now; Trello's download needs the old API key)
-* feat edit a label's name and colour, and delete a label from the board
-* bug the retired-setting warning shows twice in one launch: on the command line before login, then in the app
-* bug a malformed newsfeed reply (protocol or decoding error) keeps the stored ETag; only connect/timeout errors should
-
-## Sprint 4: richer cards and staying informed
-
-Useful for teams that rely on them, less often needed day to day.
-
-* feat show and edit custom fields on a card
-* feat board and card activity history beyond comments
-* feat watch and unwatch boards and lists
-* feat set and remove a card cover (image or colour)
-
-## Sprint 5: polish, niche and housekeeping
-
-* feat demo data that shows every feature, annotated screenshots and a short screen recording for the README
-* bug terminals that shape Arabic themselves (VTE default, Konsole, mlterm) can join the app's reordered Arabic letters wrongly
-* feat voting on cards (Power-Up)
-* feat stickers on cards
-* chore `tui-trello keys` picks out [keys] problems by message prefix; keep them in their own list
+* check saving an upload with `ctrl+s` (the app tries the OAuth login's token on Trello's API host; if Trello
+  refuses it, `ctrl+s` explains how to save from the browser, and a way that needs another login is still to find)
+* check renaming an attachment (`ctrl+r` in the `a` popup): Trello documents no endpoint for it; if it refuses, take
+  the rename out
+* check removing a cover, watching a list or a board, clearing a custom field, a check item's due date and assignee on
+  a free workspace, and voting on a board without the Voting Power-Up
+* check Arabic joining in GNOME Terminal (VTE), Konsole and mlterm: open the demo's Arabic board (`b`, "مشروع")
+* check the annotated screenshots and `docs/screenshots/demo.gif`: are the callouts well placed, does the recording
+  read well

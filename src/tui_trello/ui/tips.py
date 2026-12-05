@@ -35,7 +35,14 @@ TIPS = (
     "`{card.join}` joins a card or leaves it, `{card.members}` adds or removes anyone on the board, "
     "`{card.watch}` watches it (👀).",
     "`{card.checklist}` ticks checklist items; type new text to add an item or a checklist.",
-    "`{card.attachments}` lists a card's attachments: open one, or attach a file or a link.",
+    "`{card.attachments}` lists a card's attachments: open one, save an upload with `{attachments.save}`, or attach a "
+    "file or a link.",
+    "`{popup.edit}` in the checklist, label and attachment popups opens a menu for the highlighted row: rename, move, "
+    "delete, give an item a due date.",
+    "`{card.fields}` sets a card's custom fields; `{card.history}` shows what happened to the card, `{board.history}` "
+    "to the whole board.",
+    "`{card.vote}` votes for a card, `{card.cover}` sets its cover and `{card.stickers}` puts stickers on it; "
+    "`{board.watch}` watches the board or a list.",
     "`{editor.attach}` in a comment or description attaches a file and puts its link in.",
     "`{card.copy_link}` copies a card's link, `{card.copy_comment_link}` the link to one of its comments.",
     "`{card.open}` opens the card on trello.com.",

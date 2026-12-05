@@ -25,6 +25,7 @@ from tui_trello.models import LABEL_COLOURS, Card, CheckItem, Checklist
 from tui_trello.remote import RemoteFiles
 from tui_trello.ui import clipboard, keys_compat, render
 from tui_trello.ui.app import TrelloApp
+from tui_trello.ui.arabic import shape
 from tui_trello.ui.screens.browser import BrowserScreen
 from tui_trello.ui.screens.card import CardScreen
 from tui_trello.ui.screens.command_line import CommandLineScreen
@@ -713,21 +714,23 @@ async def test_attachments(app, monkeypatch, tmp_path) -> None:
         await pilot.press("a")
         await pilot.pause()
         assert isinstance(app.screen, AttachmentPickerScreen)
-        await pilot.press("ctrl+s")  # the file: it says how to save it, and saves nothing
-        await pilot.pause()
-        assert isinstance(app.screen, AttachmentPickerScreen) and app.screen.highlighted().name == "picker-sketch.png"
-        [toast] = app._notifications
-        assert toast.message == AttachmentPickerScreen.SAVE_IN_BROWSER and toast.title == "Can't save picker-sketch.png"
-        assert toast.severity == "warning" and opened == [] and list(tmp_path.iterdir()) == []
+        assert app.screen.highlighted().name == "picker-sketch.png"
+        await pilot.press("ctrl+s")  # the file: it asks where to save it (esc: saves nothing)
+        await settle(pilot)
+        assert isinstance(app.screen, TextPromptScreen) and app.screen.query_one(".title").content == (
+            "Save picker-sketch.png as")
+        await pilot.press("escape")
+        await settle(pilot)
+        assert isinstance(app.screen, AttachmentPickerScreen) and opened == [] and list(tmp_path.iterdir()) == []
         await pilot.press("ctrl+j", "ctrl+s")  # the link
         await pilot.pause()
-        assert [t.message for t in app._notifications][1:] == ["That's a link, not a file: enter opens it"]
+        assert [t.message for t in app._notifications] == ["That's a link, not a file: enter opens it"]
         await pilot.press("enter")
         await pilot.pause()
         assert opened == ["https://example.com/pr/42"] and not isinstance(app.screen, AttachmentPickerScreen)
 
 
-async def test_attachment_hint_names_no_save(app) -> None:
+async def test_attachment_hint_names_the_save_and_edit_keys(app) -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         await pilot.press("j", "j", "l", "a")
@@ -735,7 +738,8 @@ async def test_attachment_hint_names_no_save(app) -> None:
         assert isinstance(app.screen, AttachmentPickerScreen)
         hint = app.screen.query_one(".hint", Label)
         assert str(hint.render()).strip() == (
-            "enter: open in the browser (save files from there) · ctrl+y: copy link · paste a URL to attach it")
+            "enter: open in the browser · ctrl+s: save the file · ctrl+r: edit · ctrl+y: copy link · "
+            "paste a URL to attach it")
 
 
 async def test_attach_a_file_and_a_link(app, monkeypatch, tmp_path) -> None:
@@ -1649,8 +1653,9 @@ async def test_follow_attachment_link(app) -> None:
         assert app.screen.highlighted().name == "picker-sketch.png"
         await pilot.press("ctrl+s")
         await settle(pilot)
-        [toast] = app._notifications
-        assert toast.message == AttachmentPickerScreen.SAVE_IN_BROWSER and toast.title == "Can't save picker-sketch.png"
+        assert isinstance(app.screen, TextPromptScreen)  # it asks where to save it
+        await pilot.press("escape")
+        await settle(pilot)
 
 
 async def test_follow_attachment_link_highlights_that_attachment(app, backend, tmp_path) -> None:
@@ -2219,7 +2224,7 @@ async def test_preview_keeps_the_board(app, backend) -> None:
         app.action_open_link(arabic.url)
         await settle(pilot, 8)
         assert isinstance(app.screen, LinkPreviewScreen)
-        assert "(لجاع)" in preview_text(app)  # drawn right to left
+        assert "(" + shape("عاجل")[::-1] + ")" in preview_text(app)  # drawn right to left, its letters joined
         assert app.store.snapshot.board.id == "b-product"
         await pilot.press("escape")
         await settle(pilot)
@@ -2498,7 +2503,7 @@ async def test_preview_scrolls_with_vim_keys(app, backend) -> None:
 
 
 async def test_help_lists_picker_keys_in_views_but_not_in_a_preview(app, backend) -> None:
-    async with app.run_test(size=(120, 115)) as pilot:  # tall enough for the whole help
+    async with app.run_test(size=(120, 160)) as pilot:  # tall enough for the whole help
         await pilot.pause()
         await pilot.press("question_mark")
         await settle(pilot)
@@ -2879,7 +2884,7 @@ async def own_comment_card(app, pilot, backend, name: str = "Move cards between 
 
 
 async def test_edit_own_comment(app, backend) -> None:
-    async with app.run_test(size=(120, 60)) as pilot:
+    async with app.run_test(size=(120, 80)) as pilot:
         card = await own_comment_card(app, pilot, backend)
         await pilot.press("E")
         await settle(pilot, 6)
@@ -2927,7 +2932,7 @@ async def test_no_own_comments(app, backend, key) -> None:
 
 
 async def test_delete_own_comment(app, backend) -> None:
-    async with app.run_test(size=(120, 60)) as pilot:
+    async with app.run_test(size=(120, 90)) as pilot:
         card = await own_comment_card(app, pilot, backend)
         assert "Pushed a first version" in "\n".join(screen_lines(app))
         await pilot.press("d", "enter")
@@ -4050,14 +4055,15 @@ async def test_marking_a_card_with_no_due_date_complete_sends_nothing(app, backe
         assert toasts(app)[-1] == f"“{card.name}” has no due date to mark complete"
 
 
-def test_the_start_badge_is_in_local_time(monkeypatch) -> None:
+def test_the_start_and_due_badges_are_in_local_time(monkeypatch) -> None:
     monkeypatch.setenv("TZ", "Pacific/Auckland")
     time.tzset()
     try:
+        now = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
         start = datetime(2026, 12, 3, 23, 0, tzinfo=UTC)  # Friday 4 Dec, 12:00 in Auckland
         card = Card("c1", "Card", "l1", "b1", start=start, due=start)
-        assert render.badges(card).plain.startswith("▷ 04 Dec ")
-        assert "◷ 03 Dec" in render.badges(card).plain  # the due badge stays as it was
+        assert render.badges(card, now).plain.startswith("▷ 04 Dec ")
+        assert "◷ 04 Dec" in render.badges(card, now).plain  # the due badge is local too
     finally:
         monkeypatch.undo()
         time.tzset()

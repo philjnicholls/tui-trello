@@ -6,9 +6,10 @@ without touching any screen.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 # Trello's label colours mapped onto Rich colour names.
@@ -30,6 +31,17 @@ def _parse_date(value: str | None) -> datetime | None:
     if not value:
         return None
     return datetime.fromisoformat(value)
+
+
+OBJECT_ID = re.compile(r"[0-9a-f]{24}\Z")
+
+
+def created_at(object_id: str) -> datetime | None:
+    """When a Trello object was made, from its id: the first 8 hex digits of a 24-digit ObjectId are a Unix time.
+    None for an id that isn't one (the demo's)."""
+    if not OBJECT_ID.match(object_id):
+        return None
+    return datetime.fromtimestamp(int(object_id[:8], 16), UTC)
 
 
 @dataclass(frozen=True)
@@ -69,10 +81,12 @@ class Board:
     name: str
     url: str = ""
     starred: bool = False
+    subscribed: bool = False  # you watch it on Trello; per member, like `starred`
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Board:
-        return cls(id=data["id"], name=data["name"], url=data.get("url", ""), starred=data.get("starred", False))
+        return cls(id=data["id"], name=data["name"], url=data.get("url", ""), starred=data.get("starred", False),
+                   subscribed=bool(data.get("subscribed", False)))
 
 
 def sort_boards(boards: Iterable[Board]) -> list[Board]:
@@ -86,10 +100,33 @@ class CardList:
     name: str
     board_id: str
     pos: float = 0
+    subscribed: bool = False  # you watch it on Trello
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> CardList:
-        return cls(id=data["id"], name=data["name"], board_id=data.get("idBoard", ""), pos=data.get("pos", 0))
+        return cls(id=data["id"], name=data["name"], board_id=data.get("idBoard", ""), pos=data.get("pos", 0),
+                   subscribed=bool(data.get("subscribed", False)))
+
+
+@dataclass(frozen=True)
+class Cover:
+    """A card's cover: a colour band, or one of its attachments (an image) shown at the top of the card."""
+
+    color: str | None = None
+    attachment_id: str | None = None
+
+    @property
+    def rich_colour(self) -> str:
+        return Label("", "", self.color).rich_colour
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any] | None) -> Cover | None:
+        """None when Trello's `cover` object has neither a colour, an attachment nor an uploaded background."""
+        data = data or {}
+        if data.get("idUploadedBackground"):
+            return cls(attachment_id=data.get("idAttachment"))
+        color, attachment_id = data.get("color"), data.get("idAttachment")
+        return cls(color, attachment_id) if color or attachment_id else None
 
 
 @dataclass(frozen=True)
@@ -113,6 +150,10 @@ class Card:
     attachment_count: int = 0
     closed: bool = False  # archived on Trello; loaded boards never hold one
     list_closed: bool = False  # its list is archived; only known for a card fetched alone (backend.card)
+    cover: Cover | None = None
+    votes: int = 0  # the Voting Power-Up's: how many members voted for the card
+    voted: bool = False  # and whether the logged-in member is one of them
+    created: datetime | None = None  # when it was made: from its id, or, for the demo's, set by the demo
 
     def comment_url(self, comment_id: str) -> str:
         """A link straight to one of the card's comments, as trello.com's "Copy link" on a comment gives."""
@@ -144,6 +185,10 @@ class Card:
             attachment_count=badges.get("attachments", 0),
             closed=data.get("closed", False),
             list_closed=(data.get("list") or {}).get("closed", False),
+            cover=Cover.from_api(data.get("cover")),
+            votes=badges.get("votes", 0),
+            voted=bool(badges.get("viewingMemberVoted", False)),
+            created=created_at(data["id"]),
         )
 
 
@@ -224,6 +269,7 @@ class Comment:
     reactions: tuple[Reaction, ...] = ()
     author_username: str = ""  # for an @mention in a reply
     author_id: str = ""  # whose it is: only the author can edit a comment
+    edited: datetime | None = None  # when it was last edited, if it has been
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Comment:
@@ -236,6 +282,7 @@ class Comment:
             reactions=tuple(Reaction.from_api(r) for r in data.get("reactions") or ()),
             author_username=creator.get("username") or "",
             author_id=data.get("idMemberCreator") or creator.get("id") or "",
+            edited=_parse_date(data["data"].get("dateLastEdited")),
         )
 
     def mine(self, short_name: str, member_id: str) -> Reaction | None:
@@ -261,11 +308,13 @@ class CheckItem:
     name: str
     checked: bool = False
     pos: float = 0
+    due: datetime | None = None  # Trello's "advanced checklists": a paid-plan feature
+    member_id: str = ""  # the member the item is assigned to; likewise
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> CheckItem:
         return cls(id=data["id"], name=data.get("name") or "", checked=data.get("state") == "complete",
-                   pos=data.get("pos", 0))
+                   pos=data.get("pos", 0), due=_parse_date(data.get("due")), member_id=data.get("idMember") or "")
 
 
 @dataclass(frozen=True)
@@ -285,10 +334,133 @@ class Checklist:
             return replace(self, items=tuple(item if i.id == item.id else i for i in self.items))
         return replace(self, items=(*self.items, item))
 
+    def without_item(self, item_id: str) -> Checklist:
+        return replace(self, items=tuple(i for i in self.items if i.id != item_id))
+
+    def in_order(self) -> Checklist:
+        """The checklist with its items by `pos`, as Trello lists them."""
+        return replace(self, items=tuple(sorted(self.items, key=lambda i: i.pos)))
+
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Checklist:
         items = sorted((CheckItem.from_api(item) for item in data.get("checkItems") or ()), key=lambda i: i.pos)
         return cls(id=data["id"], name=data.get("name") or "", items=tuple(items), pos=data.get("pos", 0))
+
+
+def format_number(number: float) -> str:
+    """A number without a trailing `.0`: `3` for 3.0, `2.5` as it is."""
+    return str(int(number)) if number == int(number) else repr(number)
+
+
+@dataclass(frozen=True)
+class FieldOption:
+    """One choice of a list custom field."""
+
+    id: str
+    text: str
+    color: str = ""
+
+    @property
+    def rich_colour(self) -> str:
+        return LABEL_COLOURS.get((self.color or "").split("_")[0], "")
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> FieldOption:
+        return cls(id=data["id"], text=(data.get("value") or {}).get("text", ""), color=data.get("color") or "")
+
+
+@dataclass(frozen=True)
+class CustomField:
+    """A custom field a board defines for its cards (the Custom Fields Power-Up): text, number, date, checkbox or a
+    list of options. Each card holds its own `FieldValue`."""
+
+    id: str
+    name: str
+    type: str  # Trello's: "text", "number", "date", "checkbox" or "list"
+    options: tuple[FieldOption, ...] = ()
+    pos: float = 0
+
+    def option(self, option_id: str) -> FieldOption | None:
+        return next((o for o in self.options if o.id == option_id), None)
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> CustomField:
+        options = sorted(data.get("options") or (), key=lambda o: o.get("pos", 0))
+        return cls(id=data["id"], name=data.get("name") or "", type=data.get("type") or "text",
+                   options=tuple(FieldOption.from_api(o) for o in options),
+                   pos=data.get("pos", 0))
+
+
+@dataclass(frozen=True)
+class FieldValue:
+    """A card's value for one custom field: only the part the field's type uses is filled."""
+
+    field_id: str
+    text: str = ""
+    number: float | None = None
+    date: datetime | None = None
+    checked: bool = False
+    option_id: str = ""  # a list field's chosen option
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> FieldValue:
+        value = data.get("value") or {}
+        number = value.get("number")
+        try:
+            number = None if number in (None, "") else float(number)
+        except (TypeError, ValueError):
+            number = None
+        return cls(field_id=data.get("idCustomField") or "", text=value.get("text") or "", number=number,
+                   date=_parse_date(value.get("date")), checked=str(value.get("checked")).lower() == "true",
+                   option_id=data.get("idValue") or "")
+
+
+@dataclass(frozen=True)
+class Sticker:
+    """A small picture on a card: `image` is Trello's name for it (`rocketship`, `taco-cool`)."""
+
+    id: str
+    image: str
+    top: float = 0
+    left: float = 0
+    z_index: int = 0
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> Sticker:
+        return cls(id=data["id"], image=data.get("image") or "", top=data.get("top") or 0, left=data.get("left") or 0,
+                   z_index=data.get("zIndex") or 0)
+
+
+# Trello's free stickers: (the name Trello knows it by, an emoji for it). A custom or unknown sticker shows as 🏷.
+STICKERS = (
+    ("check", "✅"), ("heart", "❤️"), ("warning", "⚠️"), ("clock", "🕒"), ("smile", "😊"), ("laugh", "😂"),
+    ("huh", "😕"), ("frown", "☹️"), ("thumbsup", "👍"), ("thumbsdown", "👎"), ("star", "⭐"), ("rocketship", "🚀"),
+    ("pete", "🐶"), ("taco-alert", "🌮"), ("taco-angry", "🌮"), ("taco-celebrate", "🌮"), ("taco-clean", "🌮"),
+    ("taco-cool", "🌮"), ("taco-confused", "🌮"), ("taco-embarrassed", "🌮"), ("taco-love", "🌮"),
+    ("taco-money", "🌮"), ("taco-pixel", "🌮"), ("taco-proud", "🌮"), ("taco-reading", "🌮"), ("taco-robot", "🌮"),
+    ("taco-sleeping", "🌮"), ("taco-trophy", "🌮"),
+)
+UNKNOWN_STICKER = "🏷"
+
+
+def sticker_emoji(image: str) -> str:
+    return next((emoji for name, emoji in STICKERS if name == image), UNKNOWN_STICKER)
+
+
+@dataclass(frozen=True)
+class CardExtras:
+    """What a card shows that the board's card list doesn't carry: its stickers and its custom field values."""
+
+    stickers: tuple[Sticker, ...] = ()
+    fields: tuple[FieldValue, ...] = ()
+
+    def value(self, field_id: str) -> FieldValue | None:
+        return next((v for v in self.fields if v.field_id == field_id), None)
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> CardExtras:
+        return cls(stickers=tuple(Sticker.from_api(s) for s in data.get("stickers") or ()),
+                   fields=tuple(FieldValue.from_api(v) for v in data.get("customFieldItems") or ()))
 
 
 @dataclass(frozen=True)
@@ -337,6 +509,50 @@ class Notification:
             creator_username=creator.get("username") or "",
             reactions=tuple(r.native for r in reactions if not creator_id or r.member_id == creator_id),
         )
+
+
+@dataclass(frozen=True)
+class Action:
+    """One entry of Trello's activity history: who did what, when, to which card. Only the parts of the action's data
+    that its type uses are filled."""
+
+    id: str
+    type: str  # Trello's: createCard, updateCard, commentCard, addMemberToCard, ...
+    date: datetime | None
+    creator: str = ""
+    card_id: str = ""
+    card_name: str = ""
+    list_before: str = ""  # the lists' names, for a move
+    list_after: str = ""
+    list_name: str = ""
+    text: str = ""  # a comment's text
+    item_state: str = ""  # a check item's new state: "complete" or "incomplete"
+    item_name: str = ""  # a check item's name
+    label_name: str = ""
+    attachment_name: str = ""
+    board_name: str = ""
+    member_name: str = ""  # who was added to or removed from the card or board, or invited to the board
+    old: dict[str, Any] = field(default_factory=dict)  # what an update changed: the values before
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> Action:
+        detail = data.get("data") or {}
+        card = detail.get("card") or {}
+        label = detail.get("label") or {}
+        item = detail.get("checkItem") or {}
+        member = data.get("member") or {}
+        return cls(
+            id=data["id"], type=data.get("type") or "", date=_parse_date(data.get("date")),
+            creator=(data.get("memberCreator") or {}).get("fullName", ""), card_id=card.get("id", ""),
+            card_name=card.get("name", ""), list_before=(detail.get("listBefore") or {}).get("name", ""),
+            list_after=(detail.get("listAfter") or {}).get("name", ""), list_name=(detail.get("list") or {}).get(
+                "name", ""), text=detail.get("text") or "", item_state=item.get("state") or "",
+            item_name=item.get("name", ""),
+            board_name=(detail.get("board") or {}).get("name", ""),
+            label_name=label.get("name") or label.get("color") or "",
+            attachment_name=(detail.get("attachment") or {}).get("name", ""),
+            member_name=member.get("fullName") or (detail.get("memberInvited") or {}).get("fullName") or "",
+            old=dict(detail.get("old") or {}))
 
 
 def checklist_badge(checklists: list[Checklist]) -> tuple[int, int]:

@@ -2,7 +2,9 @@
 
 The app is driven by key presses, as in screenshots.py, and an SVG screenshot is taken after each one. Headless Chrome
 turns the SVGs into PNGs (it draws them as a browser would on GitHub, fonts included), and ffmpeg joins them into a GIF.
-Needs `google-chrome` (or $CHROME) and `ffmpeg` on the PATH.
+Needs `google-chrome` (or $CHROME) and `ffmpeg` on the PATH. The recording shows what the app does as it starts:
+browsing, commenting, moving, triage, search, my work, notifications, the key help, then the card's dates, a checklist
+item's menu (`ctrl+r`), custom fields (`F`) and the history (`i`).
 """
 
 import asyncio
@@ -51,6 +53,15 @@ class Recorder:
             await self.pilot.press(key)
             await self.frame(hold)
 
+    async def goto(self, name: str, hold: float = STEP) -> None:
+        """Put the browser's cursor on the card of this name: its list, then the card."""
+        snapshot = self.app.store.snapshot
+        card = next(c for c in snapshot.cards if c.name == name)
+        self.app.screen.select_list(card.list_id)
+        await self.pilot.pause(0.3)
+        self.app.screen.select_card(card.id)
+        await self.frame(hold)
+
     async def type(self, text: str, hold: float = STEP) -> None:
         for char in text:
             await self.pilot.press(KEY_NAMES.get(char, char))
@@ -89,6 +100,18 @@ async def record() -> list[tuple[str, float]]:
         await rec.press("4", hold=PAUSE * 1.5)
         # The keys for this view.
         await rec.press("question_mark", hold=PAUSE * 1.5)
+        # A card's dates, and what a checklist item's menu offers.
+        await rec.press("escape", "1")
+        await rec.goto("Move cards between lists", hold=PAUSE * 1.5)
+        await rec.press("x")
+        await rec.press("down", "down", "down")
+        await rec.press("ctrl+r", hold=PAUSE * 1.5)
+        await rec.press("escape", "escape")
+        # Custom fields, then the card's history.
+        await rec.press("F", hold=PAUSE * 1.5)
+        await rec.press("escape")
+        await rec.press("i", hold=PAUSE * 1.5)
+        await rec.press("escape")
     return rec.frames
 
 

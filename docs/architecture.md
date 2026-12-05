@@ -11,7 +11,8 @@ src/tui_trello/
                       ~/.local/state/tui-trello/remote/; see docs/remote.md
   auth.py             OAuth 2.0 + PKCE login, token refresh (OAuth2Auth)
   models.py           frozen dataclasses: Board, CardList, Card, Label, Member, Comment, Reaction, Attachment,
-                      Checklist, CheckItem, Notification;
+                      Checklist, CheckItem, Notification, Action, Cover, CustomField, FieldValue, Sticker,
+                      CardExtras;
                       BoardSnapshot (one board) and WorkSnapshot (my cards on every board), both satisfying
                       CardContext
   agenda.py           group cards by due date for My work
@@ -32,6 +33,8 @@ src/tui_trello/
     commands.py       ctrl+p providers: boards, cards
     render.py         how a card/label/due date looks, shared by every view
     bidi.py           right-to-left text: reorder per field (a compact UAX #9, clusters kept whole), BidiText, fit()
+    arabic.py         shape(): Arabic letters in their joined presentation forms, one character for one; bidi.py
+                      shapes before it reorders
     markdown.py       Markdown in descriptions, comments and checklists as styled, RTL-aware text
     desktop.py        desktop notifications: notify-send, or the terminal's OSC 777 / OSC 9
     clipboard.py      copying links: wl-copy, xclip, xsel or pbcopy, or the terminal's OSC 52
@@ -59,11 +62,11 @@ src/tui_trello/
       preview.py      LinkPreviewScreen: what a card, comment or attachment link points to, in a popup
       news.py         NewsScreen: the N popup, tui-trello's news from remote/newsfeed.md
       keys.py         the ? key reference: the keys for the screen's HELP_PLACE, a for all
-      picker.py       PickerScreen (fuzzy choose one), its label, checklist, attachment, link and file
-                      variants, and TextPromptScreen (ctrl+o attaches a file)
+      picker.py       PickerScreen (fuzzy choose one), its label, checklist, attachment, link, file, history
+                      (HistoryScreen) and sticker (StickerPickerScreen) variants, and TextPromptScreen (ctrl+o
+                      attaches a file)
 tests/                pytest; UI flows driven by key presses against the demo backend
 scripts/screenshots.py   regenerates docs/screenshots/*.svg from the demo backend
-scripts/arabic_forms.py  joins Arabic letters for those screenshots (SVGs can't shape; terminals do)
 scripts/emoji_codes.py   regenerates emoji_codes.py from iamcal emoji-data (the one download, by hand)
 scripts/release_notes.py prints one version's section of CHANGELOG.md, for the GitHub Release
 remote/               the newsfeed `remote.py` reads from GitHub
@@ -132,6 +135,24 @@ CHANGELOG.md, docs/releasing.md   what each release changed, and how to make one
 - **Right-to-left text**: anything that came from Trello goes through `ui/bidi.py` before it is drawn: `visual()`
   for short fields, `fit()` for fixed-width columns, `BidiText` for text that wraps. Never reorder a whole row:
   columns would swap sides. The CLI switches bidi terminals to explicit mode so they don't reorder screen lines.
+  `visual()` joins the Arabic letters first (`ui/arabic.py`: presentation forms, one character for one, so styles and
+  cell widths line up), in reading order and *before* reordering: a terminal that shapes by itself (VTE, Konsole,
+  mlterm) would otherwise join each letter to the wrong neighbour. Every reordering path ends in `visual()` after the
+  line was wrapped or cut, so a line is shaped as it is shown. `[ui] arabic_shaping = false` (`bidi.set_shaping`)
+  turns it off for a font without the glyphs.
+- **Card extras**: a card's stickers and custom field values come in one lazy request (`GET /cards/{id}?fields=id&
+  stickers=true&customFieldItems=true`, `Backend.card_extras`), cached per card by the store like checklists and
+  cleared when the board is reloaded; a field's definitions are fetched once per board. Changing either patches the
+  cache and publishes `extras_changed(card_id)`, which the card pane redraws on. The pane loads extras as a section
+  (`load_section("extras")`), so the scroll to a linked comment waits for it.
+- **Row menus**: `popup.edit` (`ctrl+r`) is one key id for "a menu for the highlighted row" in the checklist, label
+  and attachment popups; the menu is a plain `PickerScreen` of verbs. The text boxes and option lists in Textual don't
+  bind `ctrl+r`, so it works while the filter box has the focus.
+- **Downloads** go only to `api.trello.com`: `TrelloBackend.download_attachment` builds the path from the card and
+  attachment ids and never uses the attachment's own URL, so the bearer token is sent nowhere else. A 401 or 403 is
+  `DownloadRefused`: the store remembers it (`downloads_refused`) and the attachments popup stops asking for the
+  session, saying how to save from the web browser. The file is written under a name of its own and renamed whole, so
+  a failure leaves nothing.
 - **Keys**: motions (`j` `k` `gg` `G` `ctrl+d` `ctrl+u`) live once in `TrelloApp` and act on the focused widget,
   trying its `action_cursor_down`, `action_first`, `action_scroll_home`, ... in turn (`MOTIONS`). Two-key sequences
   are in `keymap.CHORD_DEFAULTS`. Screens bind only what is theirs: `h`/`l`, and their verbs. Keep
@@ -169,6 +190,9 @@ concurrently.
 |                         | `backend/trello.py`; show it in `ui/render.py`.                                       |
 | a picker                | `await self.app.push_screen_wait(PickerScreen(title, [Choice(label, value), ...]))`   |
 |                         | inside a `@work` method.                                                              |
+| a row-menu verb         | a `Choice` in the popup's `action_row_menu` (`ChecklistPickerScreen`,                 |
+|                         | `LabelPickerScreen`, `AttachmentPickerScreen`), and a branch that runs it through a   |
+|                         | `Store` method; the popup reloads its rows afterwards.                                |
 
 Every new feature should come with a test in `tests/test_app.py` that drives it with key presses against
 `DemoBackend`; those run in a second or two and need no network.

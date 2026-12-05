@@ -42,7 +42,7 @@ from tui_trello.models import Notification
 from tui_trello.prefs import Prefs
 from tui_trello.remote import RECHECK_EVERY, NewsItem, RemoteFiles
 from tui_trello.store import Store
-from tui_trello.ui import desktop, follow, keymap, keys_compat, markdown, render
+from tui_trello.ui import bidi, desktop, follow, keymap, keys_compat, markdown, render
 from tui_trello.ui.commands import BoardCommands, CardCommands
 from tui_trello.ui.screens.browser import BrowserScreen
 from tui_trello.ui.screens.card import CardScreen
@@ -136,6 +136,7 @@ class TrelloApp(App):
                  prefs: Prefs | None = None, open_url: str = "", remote: RemoteFiles | None = None) -> None:
         super().__init__(ansi_color=settings.transparent)
         self.settings = settings
+        bidi.set_shaping(settings.arabic_shaping)
         self.keymap = keymap.KeyMap.build(settings.keys)  # `[keys]`, checked; problems are in `keymap.warnings`
         self.set_keymap(self.keymap.textual)
         self.prefs = prefs or Prefs()

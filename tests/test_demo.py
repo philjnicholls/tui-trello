@@ -153,17 +153,18 @@ async def test_move_a_card_to_another_board() -> None:
     backend = DemoBackend()
     product = await backend.board_snapshot("b-product")
     home = await backend.board_snapshot("b-home")
-    card = next(c for c in product.cards if {lb.id for lb in c.labels} == {"bug", "blocked"})
+    card = next(c for c in product.cards if {lb.name for lb in c.labels} == {"bug", "blocked"})
     to_do = next(lst for lst in home.lists if lst.name == "To do")
     first = min(c.pos for c in home.cards if c.list_id == to_do.id)
     moved = await backend.move_card_to_board(card, "b-home", to_do.id)
     assert (moved.board_id, moved.list_id) == ("b-home", to_do.id) and moved.pos < first
     assert card.id not in {c.id for c in (await backend.board_snapshot("b-product")).cards}
     assert moved in (await backend.board_snapshot("b-home")).cards
-    assert {lb.id for lb in moved.labels} == {"bug", "blocked"}  # Home has the same labels
+    assert {lb.name for lb in moved.labels} == {"bug", "blocked"}  # Home has labels with the same names and colours
+    assert all(lb.id.endswith("-b-home") for lb in moved.labels)  # its own, not Product roadmap's
     arabic = await backend.board_snapshot("b-arabic")
     again = await backend.move_card_to_board(moved, "b-arabic", arabic.lists[0].id)
-    assert {lb.id for lb in again.labels} == {"blocked"}  # the Arabic board's "bug" label has another id
+    assert {lb.name for lb in again.labels} == {"blocked"}  # the Arabic board's "bug" label has another name
     with pytest.raises(BackendError):
         await backend.move_card_to_board(again, "b-home", arabic.lists[0].id)
 
@@ -215,3 +216,160 @@ async def test_create_close_and_star_a_board() -> None:
     assert [b.name for b in await backend.boards()][:2] == ["Home", "Product roadmap"]
     await backend.set_starred(home, False)
     assert [b.name for b in await backend.boards()][0] == "Product roadmap"
+
+
+async def test_the_demo_has_an_example_of_every_feature() -> None:
+    from tui_trello.ui import render
+
+    backend = DemoBackend()
+    product = await backend.board_snapshot("b-product")
+    cards = {c.name: c for c in product.cards}
+    moving = cards["Move cards between lists"]
+    now = datetime.now(UTC)
+    # dates: a card due later today (it shows as a time), a start date, a creation time
+    due = moving.due.astimezone()
+    assert due.date() == now.astimezone().date() and render.due_text(moving, now).plain.endswith(f"{due:%H:%M}")
+    assert cards["Offline cache for boards"].start is not None and moving.created is not None
+    # an edited comment
+    assert any(c.edited for c in await backend.comments(moving.id))
+    # check items with a due date and an assignee
+    [checklist] = await backend.checklists(moving.id)
+    assert any(i.due for i in checklist.items) and any(i.member_id for i in checklist.items)
+    # custom fields of every type, with values on four cards
+    fields = await backend.custom_fields("b-product")
+    assert {f.type for f in fields} == {"text", "number", "date", "checkbox", "list"}
+    assert (await backend.custom_fields("b-home")) == []
+    valued = [c for c in product.cards if (await backend.card_extras(c.id)).fields]
+    assert len(valued) == 4
+    # a colour cover and an image cover
+    assert any(c.cover and c.cover.color for c in product.cards) and any(
+        c.cover and c.cover.attachment_id for c in product.cards)
+    # votes (one of them mine), stickers
+    assert any(c.votes for c in product.cards) and any(c.voted for c in product.cards)
+    assert (await backend.card_extras(moving.id)).stickers
+    # a watched board and a watched list
+    assert any(b.subscribed for b in await backend.boards()) and any(lst.subscribed for lst in product.lists)
+    # history: moves, creations and comments
+    kinds = {a.type for a in await backend.board_actions("b-product")}
+    assert {"createCard", "updateCard", "commentCard"} <= kinds
+
+
+async def card_named(backend: DemoBackend, name: str, board: str = "b-product"):
+    return next(c for c in (await backend.board_snapshot(board)).cards if c.name == name)
+
+
+async def test_the_demo_edits_checklists() -> None:
+    from tui_trello.backend import UNSET
+
+    backend = DemoBackend()
+    card = await card_named(backend, "Move cards between lists")
+    [checklist] = await backend.checklists(card.id)
+    first, second = checklist.items[:2]
+    renamed = await backend.update_check_item(card.id, first, name="Renamed", pos="bottom", due=UNSET, member_id="m2")
+    assert (renamed.name, renamed.member_id) == ("Renamed", "m2")
+    [checklist] = await backend.checklists(card.id)
+    assert checklist.items[-1].id == first.id and checklist.items[0].id == second.id  # moved to the bottom
+    await backend.update_check_item(card.id, first, member_id=None, due=None)
+    assert (await backend.checklists(card.id))[0].items[-1].member_id == ""
+    await backend.delete_check_item(card.id, second.id)
+    assert len((await backend.checklists(card.id))[0].items) == len(checklist.items) - 1
+    other = await backend.create_checklist(card.id, "Second")
+    await backend.update_checklist(other, name="Renamed list", pos="top")
+    assert [c.name for c in await backend.checklists(card.id)] == ["Renamed list", "Tasks"]
+    await backend.delete_checklist(other.id)
+    assert [c.name for c in await backend.checklists(card.id)] == ["Tasks"]
+    with pytest.raises(BackendError):
+        await backend.delete_check_item(card.id, "nope")
+    with pytest.raises(BackendError):
+        await backend.delete_checklist("nope")
+
+
+async def test_the_demo_edits_attachments_and_saves_uploads(tmp_path) -> None:
+    backend = DemoBackend()
+    card = await card_named(backend, "Move cards between lists")
+    upload, link = await backend.attachments(card.id)
+    await backend.download_attachment(card.id, upload, tmp_path / "saved.png")
+    assert (tmp_path / "saved.png").read_bytes().startswith(b"\x89PNG")
+    with pytest.raises(BackendError):
+        await backend.download_attachment(card.id, link, tmp_path / "link")
+    assert (await backend.rename_attachment(card.id, upload, "new.png")).name == "new.png"
+    await backend.delete_attachment(card.id, upload.id)
+    assert [a.id for a in await backend.attachments(card.id)] == [link.id]
+    assert (await backend.card(card.id)).attachment_count == 1
+
+
+async def test_the_demo_edits_labels_per_board() -> None:
+    backend = DemoBackend()
+    card = await card_named(backend, "Crash when a card has no description")
+    [bug] = card.labels
+    home_bug = next(lb for lb in await backend.labels("b-home") if lb.name == "bug")
+    assert bug.id != home_bug.id  # each board has labels of its own
+    updated = await backend.update_label(bug, name="defect", color=None)
+    assert (updated.name, updated.color) == ("defect", None)
+    assert (await card_named(backend, card.name)).labels == (updated,)
+    assert any(lb.name == "bug" for lb in await backend.labels("b-home"))  # the other board's is untouched
+    await backend.delete_label(bug.id)
+    assert (await card_named(backend, card.name)).labels == ()
+    assert bug.id not in {lb.id for lb in await backend.labels("b-product")}
+
+
+async def test_the_demo_watches_votes_covers_and_stickers() -> None:
+    from tui_trello.models import Cover
+
+    backend = DemoBackend()
+    board = await backend.set_board_watching((await backend.boards())[0], True)
+    assert board.subscribed and (await backend.board_snapshot(board.id)).board.subscribed
+    [lst] = [lst for lst in await backend.lists("b-product") if lst.name == "Inbox"]
+    assert (await backend.set_list_watching(lst, True)).subscribed
+    card = await card_named(backend, "Offline cache for boards")
+    assert (await backend.add_vote(card, "m1")).voted and (await backend.card(card.id)).votes == 1
+    assert (await backend.remove_vote(card, "m1")).votes == 0
+    home = await card_named(backend, "Book boiler service", "b-home")
+    with pytest.raises(BackendError, match="voting may be off"):
+        await backend.add_vote(home, "m1")
+    assert (await backend.set_cover(card, color="sky")).cover == Cover("sky")
+    assert (await backend.remove_cover(card)).cover is None
+    sticker = await backend.add_sticker(card.id, "heart", left=20, z_index=1)
+    assert (await backend.card_extras(card.id)).stickers == (sticker,)
+    await backend.remove_sticker(card.id, sticker.id)
+    assert (await backend.card_extras(card.id)).stickers == ()
+
+
+async def test_the_demo_sets_custom_fields() -> None:
+    from tui_trello.models import FieldValue
+
+    backend = DemoBackend()
+    card = await card_named(backend, "Offline cache for boards")
+    estimate = next(f for f in await backend.custom_fields("b-product") if f.name == "Estimate")
+    await backend.set_custom_field(card.id, estimate, FieldValue(estimate.id, number=3))
+    assert (await backend.card_extras(card.id)).value(estimate.id).number == 3
+    await backend.set_custom_field(card.id, estimate, None)
+    assert (await backend.card_extras(card.id)).value(estimate.id) is None
+    with pytest.raises(BackendError):  # a field of another board
+        home = await card_named(backend, "Book boiler service", "b-home")
+        await backend.set_custom_field(home.id, estimate, FieldValue(estimate.id, number=1))
+
+
+async def test_the_demo_records_history_of_its_own_changes() -> None:
+    backend = DemoBackend()
+    card = await card_named(backend, "Offline cache for boards")
+    lists = await backend.lists("b-product")
+    await backend.move_card(card, next(lst.id for lst in lists if lst.name == "Doing"))
+    await backend.rename_card(card, "Cache")
+    await backend.archive_card(card)
+    kinds = [(a.type, a.old) for a in (await backend.card_actions(card.id))[:3]]
+    assert kinds == [("updateCard", {"closed": False}), ("updateCard", {"name": "Offline cache for boards"}),
+                     ("updateCard", {})]
+    assert len(await backend.card_actions(card.id)) <= 50
+
+
+async def test_the_demo_logs_the_state_of_a_check_item_it_changes() -> None:
+    backend = DemoBackend()
+    card = await card_named(backend, "Move cards between lists")
+    [checklist] = await backend.checklists(card.id)
+    item = checklist.items[0]
+    await backend.set_check_item(card.id, item, True)
+    await backend.set_check_item(card.id, item, False)
+    states = [(a.item_state, a.text) for a in await backend.card_actions(card.id)
+              if a.type == "updateCheckItemStateOnCard"]
+    assert states[:2] == [("incomplete", ""), ("complete", "")]

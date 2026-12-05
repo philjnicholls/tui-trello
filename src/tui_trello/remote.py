@@ -2,7 +2,8 @@
 
 `remote/newsfeed.md` is read from the repository's `main` branch over HTTPS, at most once an hour, with an ETag so an
 unchanged file costs a 304, and kept in `$XDG_STATE_HOME/tui-trello/remote/`. Nothing here raises to its caller: when
-GitHub can't be reached, or answers anything unexpected, the last good copy stays. The URL is fixed in this module;
+GitHub can't be reached, or answers anything unexpected, the last good copy stays (and its ETag too, unless GitHub did
+answer, with something unusable: that forgets the ETag). The URL is fixed in this module;
 nothing fetched can change where the app fetches from, or any setting. See docs/remote.md.
 
 This module has no UI and imports no Textual, so the command line can use it.
@@ -135,9 +136,13 @@ class RemoteFiles:
                                      headers={"User-Agent": "tui-trello"}) as client:
             try:
                 fetched = await self._fetch(client, NEWS_FILE, NEWS_LIMIT, parse_news, meta)
-            except (httpx.HTTPError, OSError, TimeoutError) as exc:  # offline: keep what is cached
+            except (httpx.NetworkError, httpx.TimeoutException, httpx.ProxyError, httpx.UnsupportedProtocol, OSError,
+                    TimeoutError) as exc:  # no reply arrived (offline, timed out, proxy or URL trouble): keep the ETag
                 log.debug("remote files: %r", exc)
                 fetched = None  # no answer at all: the ETag may still be good
+            except httpx.HTTPError as exc:  # a reply that arrived malformed (protocol, decoding): the ETag may be wrong
+                log.debug("remote files: %r", exc)
+                fetched = False
         if fetched:
             meta["fetched"] = time.time()
         elif fetched is False and isinstance(meta.get("etags"), dict):

@@ -20,22 +20,27 @@ from textual.dom import DOMNode
 from textual.signal import Signal
 
 from tui_trello import links
-from tui_trello.backend import Backend, BackendError
+from tui_trello.backend import UNSET, Backend, BackendError, DownloadRefused
 from tui_trello.drafts import Draft, Drafts, Kind, new_card_id
 from tui_trello.models import (
+    Action,
     Attachment,
     Board,
     BoardSnapshot,
     Card,
     CardContext,
+    CardExtras,
     CardList,
     CardPreview,
     CheckItem,
     Checklist,
     Comment,
+    CustomField,
+    FieldValue,
     Label,
     Member,
     Notification,
+    Sticker,
     WorkSnapshot,
     checklist_badge,
     sort_boards,
@@ -110,11 +115,14 @@ class _CardTurn:
 
 
 class Store:
+    EXTRAS_TRIES = 3  # fetches of a card's extras before giving up on one that no save or drop overtakes
+
     def __init__(self, owner: DOMNode, backend: Backend, drafts: Drafts | None = None) -> None:
         self.backend = backend
         self.drafts = drafts or Drafts()
         self.drafts_changed: Signal[str] = Signal(owner, "drafts_changed")  # with the card's (or new card draft's) id
         self.comments_changed: Signal[str] = Signal(owner, "comments_changed")  # likewise; for reactions
+        self.extras_changed: Signal[str] = Signal(owner, "extras_changed")  # likewise; for stickers, custom fields
         self._me: Member | None = None
         # Per card with membership or watch changes under way or queued; gone once its queue is idle.
         self._card_turns: dict[str, _CardTurn] = {}
@@ -133,6 +141,15 @@ class Store:
         self._comments: dict[str, list[Comment]] = {}
         self._checklists: dict[str, list[Checklist]] = {}
         self._attachments: dict[str, list[Attachment]] = {}
+        self._extras: dict[str, CardExtras] = {}  # stickers and custom field values, by card
+        # Each card's extras generation, a tick of `_extras_tick`: it changes on every save to the card's extras and
+        # every drop of them, so a fetch that began before one knows its reply may predate it. A card not in
+        # `_extras_gen` is at `_extras_dropped`, the tick of the last drop of all of them.
+        self._extras_tick = 0
+        self._extras_gen: dict[str, int] = {}
+        self._extras_dropped = 0
+        self._custom_fields: dict[str, list[CustomField]] = {}  # the definitions, by board
+        self.downloads_refused = False  # Trello refused a download this session: the app's login can't fetch uploads
         self._labels: dict[str, list[Label]] = {}  # by board, for boards other than the open one
         self._members: dict[str, list[Member]] = {}  # likewise
         self._card_drafts_in_use: Counter[str] = Counter()  # new-card drafts open in a box or being sent, by id
@@ -199,11 +216,17 @@ class Store:
             if not opened and self.board_loading == 0 and self.snapshot is None:
                 self.board_changed.publish(None)  # nothing is open or coming, however it ended: say so
         self.snapshot = snapshot
+        self._drop_card_caches()
+        self.board_changed.publish(self.snapshot)
+        return self.snapshot
+
+    def _drop_card_caches(self) -> None:
+        """Forget everything cached per card and per board: the open board was reloaded or is gone."""
         self._comments.clear()
         self._checklists.clear()
         self._attachments.clear()
-        self.board_changed.publish(self.snapshot)
-        return self.snapshot
+        self._drop_extras()
+        self._custom_fields.clear()
 
     def _removed_since(self, started: int) -> list[str]:
         return [card_id for card_id, removed in self._removed.items() if removed > started]
@@ -422,6 +445,7 @@ class Store:
         self._remove(card.id)
         for cached in (self._comments, self._checklists, self._attachments):
             cached.pop(card.id, None)
+        self._drop_extras(card.id)
         for kind in ("comment", "desc"):
             self.save_draft(kind, card.id, "")
 
@@ -444,6 +468,16 @@ class Store:
         if card := self.find_card(card_id):
             self._replace(replace(card, comment_count=max(card.comment_count - 1, 0)))
         self.comments_changed.publish(card_id)
+
+    async def card_actions(self, card_id: str) -> list[Action]:
+        """The card's latest actions, newest first. Not cached."""
+        async with self._busy("history"):
+            return await self.backend.card_actions(card_id)
+
+    async def board_actions(self, board_id: str) -> list[Action]:
+        """The board's latest actions, newest first. Not cached."""
+        async with self._busy("history"):
+            return await self.backend.board_actions(board_id)
 
     async def search_cards(self, query: str) -> list[CardPreview]:
         """Cards on every board, archived ones too, matching what Trello's search makes of the query. Not cached."""
@@ -527,6 +561,75 @@ class Store:
         self._patch_checklists(card_id, lambda checklists: [*checklists, checklist])
         return checklist
 
+    def _find_item(self, card_id: str, item: CheckItem) -> tuple[Checklist, CheckItem]:
+        """The checklist holding the item, and the item as it is now, from the cache; raises BackendError if it isn't
+        there (the checklists were dropped meanwhile)."""
+        for checklist in self._checklists.get(card_id, []):
+            if found := next((i for i in checklist.items if i.id == item.id), None):
+                return checklist, found
+        raise BackendError("That checklist item is gone")
+
+    def _item_replaced(self, card_id: str, updated: CheckItem) -> None:
+        self._patch_checklists(card_id, lambda checklists: [
+            c.with_item(updated).in_order() if any(i.id == updated.id for i in c.items) else c for c in checklists])
+
+    async def _update_check_item(self, card_id: str, item: CheckItem, **changes) -> CheckItem:
+        async with self._busy("save"):
+            updated = await self.backend.update_check_item(card_id, item, **changes)
+        self._item_replaced(card_id, updated)
+        return updated
+
+    async def rename_check_item(self, card_id: str, item: CheckItem, name: str) -> CheckItem:
+        return await self._update_check_item(card_id, item, name=name)
+
+    async def set_check_item_due(self, card_id: str, item: CheckItem, due: datetime | None) -> CheckItem:
+        return await self._update_check_item(card_id, item, due=due)
+
+    async def set_check_item_member(self, card_id: str, item: CheckItem, member_id: str | None) -> CheckItem:
+        return await self._update_check_item(card_id, item, member_id=member_id)
+
+    async def move_check_item(self, card_id: str, item: CheckItem, where: str) -> CheckItem | None:
+        """Move the item one place `up` or `down` its checklist, or to the `top` or `bottom`; None if it is there
+        already. Moves queue, and each acts on the order the one before left."""
+        async with self._card_turn(item.id):
+            checklist, item = self._find_item(card_id, item)
+            pos = new_position(checklist.items, item.id, where)
+            if pos is None:
+                return None
+            return await self._update_check_item(card_id, item, pos=pos)
+
+    async def delete_check_item(self, card_id: str, item: CheckItem) -> None:
+        async with self._busy("save"):
+            await self.backend.delete_check_item(card_id, item.id)
+        self._patch_checklists(card_id, lambda checklists: [c.without_item(item.id) for c in checklists])
+
+    async def rename_checklist(self, card_id: str, checklist: Checklist, name: str) -> Checklist:
+        return await self._update_checklist(card_id, checklist, name=name)
+
+    async def move_checklist(self, card_id: str, checklist: Checklist, where: str) -> Checklist | None:
+        """Move the checklist one place `up` or `down` the card, or to the `top` or `bottom`; None if it is there
+        already."""
+        async with self._card_turn(checklist.id):
+            current = next((c for c in self._checklists.get(card_id, []) if c.id == checklist.id), None)
+            if current is None:
+                raise BackendError("That checklist is gone")
+            pos = new_position(self._checklists[card_id], current.id, where)
+            if pos is None:
+                return None
+            return await self._update_checklist(card_id, current, pos=pos)
+
+    async def _update_checklist(self, card_id: str, checklist: Checklist, **changes) -> Checklist:
+        async with self._busy("save"):
+            updated = await self.backend.update_checklist(checklist, **changes)
+        self._patch_checklists(card_id, lambda checklists: sorted(
+            (updated if c.id == updated.id else c for c in checklists), key=lambda c: c.pos))
+        return updated
+
+    async def delete_checklist(self, card_id: str, checklist: Checklist) -> None:
+        async with self._busy("save"):
+            await self.backend.delete_checklist(checklist.id)
+        self._patch_checklists(card_id, lambda checklists: [c for c in checklists if c.id != checklist.id])
+
     def _patch_checklists(self, card_id: str, change: Callable[[list[Checklist]], list[Checklist]]) -> None:
         """Apply `change` to the card's cached checklists, if they are loaded, and bring its ☑ badge in line."""
         if card_id not in self._checklists:
@@ -534,6 +637,10 @@ class Store:
         self._checklists[card_id] = change(self._checklists[card_id])
         if card := self.find_card(card_id):
             self._replace(replace(card, checklist=checklist_badge(self._checklists[card_id])))
+
+    def cached_attachments(self, card_id: str) -> list[Attachment]:
+        """The card's attachments if they are loaded, else none; no request."""
+        return self._attachments.get(card_id, [])
 
     def has_attachments(self, card_id: str) -> bool:
         return bool(self._attachments.get(card_id))
@@ -563,6 +670,120 @@ class Store:
         if card := self.find_card(card_id):
             count = len(self._attachments[card_id]) if card_id in self._attachments else card.attachment_count + 1
             self._replace(replace(card, attachment_count=count))
+
+    def cached_extras(self, card_id: str) -> CardExtras | None:
+        """The card's stickers and field values if they are loaded; no request."""
+        return self._extras.get(card_id)
+
+    async def card_extras(self, card_id: str, refresh: bool = False) -> CardExtras:
+        """The card's stickers and field values, from the cache or else from Trello. A reply to a fetch that a save
+        or a drop overtook may predate it, so it isn't kept: the extras are fetched again (or taken from the cache,
+        patched by the save), unless the card is no longer loaded (deleted, or its board closed), when the reply is
+        returned as it is. Overtaken every time, it's the cache if there is one, else the last reply, not kept."""
+        extras = None
+        for _ in range(self.EXTRAS_TRIES):
+            if card_id in self._extras and not refresh:
+                return self._extras[card_id]
+            generation = self._extras_generation(card_id)
+            async with self._busy("extras"):
+                extras = await self.backend.card_extras(card_id)
+            if generation == self._extras_generation(card_id):
+                self._extras[card_id] = extras
+                return extras
+            if self.find_card(card_id) is None:
+                return extras  # nowhere to show them, and Trello may not have the card: don't ask again
+        if card_id in self._extras:
+            return self._extras[card_id]
+        assert extras is not None
+        return extras
+
+    def _extras_generation(self, card_id: str) -> int:
+        return self._extras_gen.get(card_id, self._extras_dropped)
+
+    def _bump_extras(self, card_id: str) -> None:
+        self._extras_tick += 1
+        self._extras_gen[card_id] = self._extras_tick
+
+    def _drop_extras(self, card_id: str | None = None) -> None:
+        """Forget the card's cached extras, or every card's, and overtake the fetches under way for them."""
+        if card_id is None:
+            self._extras.clear()
+            self._extras_gen.clear()
+            self._extras_tick += 1
+            self._extras_dropped = self._extras_tick
+        else:
+            self._extras.pop(card_id, None)
+            self._bump_extras(card_id)
+
+    async def custom_fields(self, board_id: str) -> list[CustomField]:
+        """The board's custom field definitions, by position; asked of Trello once per board (until it is reloaded)."""
+        if board_id not in self._custom_fields:
+            async with self._busy("extras"):
+                self._custom_fields[board_id] = await self.backend.custom_fields(board_id)
+        return self._custom_fields[board_id]
+
+    async def set_custom_field(self, card_id: str, field: CustomField, value: FieldValue | None) -> None:
+        """Set the card's value for the field, or clear it (None)."""
+        async with self._busy("save"):
+            await self.backend.set_custom_field(card_id, field, value)
+
+        def patch(extras: CardExtras) -> CardExtras:
+            kept = tuple(v for v in extras.fields if v.field_id != field.id)
+            return replace(extras, fields=(*kept, replace(value, field_id=field.id)) if value else kept)
+
+        self._patch_extras(card_id, patch)
+
+    async def add_sticker(self, card_id: str, image: str) -> Sticker:
+        """Put a sticker on the card, spread along it so that stickers don't pile up on one another."""
+        count = len((await self.card_extras(card_id)).stickers)
+        async with self._busy("save"):
+            sticker = await self.backend.add_sticker(card_id, image, left=-60 + (count * 40) % 161, z_index=count + 1)
+        self._patch_extras(card_id, lambda extras: replace(
+            extras, stickers=(*(s for s in extras.stickers if s.id != sticker.id), sticker)))  # once, if fetched too
+        return sticker
+
+    async def remove_sticker(self, card_id: str, sticker: Sticker) -> None:
+        async with self._busy("save"):
+            await self.backend.remove_sticker(card_id, sticker.id)
+        self._patch_extras(card_id, lambda extras: replace(
+            extras, stickers=tuple(s for s in extras.stickers if s.id != sticker.id)))
+
+    def _patch_extras(self, card_id: str, change: Callable[[CardExtras], CardExtras]) -> None:
+        """After a save: apply `change` to the card's cached extras as they are now, and overtake the fetches under
+        way. If they aren't cached (never loaded, or dropped by a board reload meanwhile), leave it to the next look
+        to fetch them whole; a pane showing the card is told either way, so it looks again."""
+        self._bump_extras(card_id)
+        if card_id in self._extras:
+            self._extras[card_id] = change(self._extras[card_id])
+        self.extras_changed.publish(card_id)
+
+    async def delete_attachment(self, card_id: str, attachment: Attachment) -> None:
+        async with self._busy("save"):
+            await self.backend.delete_attachment(card_id, attachment.id)
+        if card_id in self._attachments:
+            self._attachments[card_id] = [a for a in self._attachments[card_id] if a.id != attachment.id]
+        if card := self.find_card(card_id):
+            count = len(self._attachments[card_id]) if card_id in self._attachments else card.attachment_count - 1
+            self._replace(replace(card, attachment_count=max(count, 0)))
+
+    async def rename_attachment(self, card_id: str, attachment: Attachment, name: str) -> Attachment:
+        async with self._busy("save"):
+            renamed = await self.backend.rename_attachment(card_id, attachment, name)
+        if card_id in self._attachments:
+            self._attachments[card_id] = [renamed if a.id == attachment.id else a for a in self._attachments[card_id]]
+        if card := self.find_card(card_id):
+            self._replace(card)  # the card pane lists its attachments: have it redraw
+        return renamed
+
+    async def download_attachment(self, card_id: str, attachment: Attachment, dest: Path) -> None:
+        """Save an upload to `dest`. Once Trello has refused (`DownloadRefused`) it won't be asked again this
+        session: `downloads_refused` is set, and the caller says how to save from the browser instead."""
+        try:
+            async with self._busy("download"):
+                await self.backend.download_attachment(card_id, attachment, dest)
+        except DownloadRefused:
+            self.downloads_refused = True
+            raise
 
     async def labels(self, board_id: str) -> list[Label]:
         """A board's labels, sorted by name."""
@@ -658,6 +879,20 @@ class Store:
         self._replace(updated)
         return updated
 
+    async def toggle_vote(self, card: Card) -> Card:
+        """Vote for the card, or take your vote back. Changes queue, as watching does."""
+        me = await self.me()
+        async with self._card_turn(card.id) as turn:
+            card = self._current(card, turn)
+            async with self._busy("save"):
+                if card.voted:
+                    updated = await self.backend.remove_vote(card, me.id)
+                else:
+                    updated = await self.backend.add_vote(card, me.id)
+            turn.last = updated
+            self._replace(updated)
+        return updated
+
     async def toggle_due_complete(self, card: Card) -> Card:
         """Tick the card's due date as complete, or untick it. Changes queue, as watching does."""
         async with self._card_turn(card.id) as turn:
@@ -666,6 +901,19 @@ class Store:
                 updated = await self.backend.set_due_complete(card, not card.due_complete)
             turn.last = updated
             self._replace(updated)
+        return updated
+
+    async def set_cover(self, card: Card, *, color: str | None = None, attachment_id: str | None = None) -> Card:
+        async with self._busy("save"):
+            updated = await self.backend.set_cover(card, color=color, attachment_id=attachment_id)
+        self._replace(updated)
+        return updated
+
+    async def remove_cover(self, card: Card) -> Card:
+        """Take the cover off. The card is as Trello sends it back: if that still has a cover, so does the card."""
+        async with self._busy("save"):
+            updated = await self.backend.remove_cover(card)
+        self._replace(updated)
         return updated
 
     async def rename_card(self, card: Card, name: str) -> Card:
@@ -839,9 +1087,7 @@ class Store:
             self.work_changed.publish(self.work)
         if self.snapshot and self.snapshot.board.id == board.id:
             self.snapshot = None
-            self._comments.clear()
-            self._checklists.clear()
-            self._attachments.clear()
+            self._drop_card_caches()
             self.board_changed.publish(None)
 
     async def toggle_star(self, board: Board) -> Board:
@@ -856,6 +1102,29 @@ class Store:
         if self.work and updated.id in self.work.boards:
             self.work.boards[updated.id] = updated
             self.work_changed.publish(self.work)
+        return updated
+
+    async def toggle_board_watching(self, board: Board) -> Board:
+        """Watch the board, or stop watching it, for the logged-in member."""
+        async with self._busy("save"):
+            updated = await self.backend.set_board_watching(board, not board.subscribed)
+        if self._boards is not None:
+            self._boards = sort_boards(updated if b.id == updated.id else b for b in self._boards)
+        if self.snapshot and self.snapshot.board.id == updated.id:
+            self.snapshot.board = updated
+            self.board_changed.publish(self.snapshot)
+        if self.work and updated.id in self.work.boards:
+            self.work.boards[updated.id] = updated
+            self.work_changed.publish(self.work)
+        return updated
+
+    async def toggle_list_watching(self, card_list: CardList) -> CardList:
+        """Watch the list, or stop watching it, for the logged-in member."""
+        async with self._card_turn(card_list.id):
+            current = self.list_in_order(card_list)
+            async with self._busy("save"):
+                updated = await self.backend.set_list_watching(current, not current.subscribed)
+            self._list_replaced(updated)
         return updated
 
     async def archived_cards(self, board_id: str) -> list[Card]:
@@ -894,6 +1163,41 @@ class Store:
         elif card.board_id in self._labels:
             self._labels[card.board_id].append(label)
         return await self.toggle_label(card, label)
+
+    async def edit_label(self, board_id: str, label: Label, *, name: str | None = None,
+                         color: str | None = UNSET) -> Label:
+        """Rename the label, or change its colour (None for no colour), and show it so on every card that has it."""
+        async with self._busy("save"):
+            updated = await self.backend.update_label(label, name=name, color=color)
+        self._labelled(board_id, label.id, updated)
+        return updated
+
+    async def delete_label(self, board_id: str, label: Label) -> None:
+        """Delete the label from the board; it comes off every card there."""
+        async with self._busy("save"):
+            await self.backend.delete_label(label.id)
+        self._labelled(board_id, label.id, None)
+
+    def _labelled(self, board_id: str, label_id: str, new: Label | None) -> None:
+        """Replace the label (by id) with `new`, or drop it, in the board's label lists and on every card of the open
+        board and my work that has it; one signal for each."""
+        def patch(labels):
+            return type(labels)(new if new and lb.id == label_id else lb for lb in labels if new or lb.id != label_id)
+
+        def patch_card(card: Card) -> Card:
+            return replace(card, labels=patch(card.labels)) if any(lb.id == label_id for lb in card.labels) else card
+
+        if self.snapshot and self.snapshot.board.id == board_id:
+            self.snapshot.labels = patch(self.snapshot.labels)
+            self.snapshot.cards = [patch_card(c) for c in self.snapshot.cards]
+            self.board_changed.publish(self.snapshot)
+        elif board_id in self._labels:
+            self._labels[board_id] = patch(self._labels[board_id])
+        if self.work and any(lb.id == label_id for c in self.work.cards for lb in c.labels):
+            self.work.cards = [patch_card(c) for c in self.work.cards]
+            self.work_changed.publish(self.work)
+        for card_id, (made, card) in list(self._made.items()):
+            self._made[card_id] = (made, patch_card(card))
 
     def _remove(self, card_id: str) -> None:
         """Take the card out of every loaded snapshot that has it, and tell their screens: the counterpart of

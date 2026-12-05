@@ -5,6 +5,7 @@ they are followed (`tui_trello.ui.follow`)."""
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import ClassVar
 
 from rich.console import Group
@@ -16,7 +17,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Label, Static
 
-from tui_trello import links
+from tui_trello import links, when
 from tui_trello.backend import BackendError
 from tui_trello.emoji import with_emoji
 from tui_trello.files import human_size
@@ -168,7 +169,7 @@ class LinkPreviewScreen(ModalScreen[str | None]):
             facts = [("File", attachment.file_name or attachment.name),
                      ("Size", human_size(attachment.size) if attachment.size else ""),
                      ("Type", attachment.mime_type),
-                     ("Added", f"{attachment.date:%d %b %Y}" if attachment.date else "")]
+                     ("Added", when.stamp(attachment.date, datetime.now(UTC)) if attachment.date else "")]
             lines += [Text.assemble((f"{name:<6}", "dim"), value) for name, value in facts if value]
         else:
             lines += [Text.assemble(("Link  ", "dim"), attachment.url), Text(attachment_hint(attachment), style="dim")]

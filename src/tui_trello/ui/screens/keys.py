@@ -55,16 +55,25 @@ KEYS = [
         ("", "in a comment or description, {editor.attach} attaches a file and puts its link in"),
         ("{card.description}", "edit the description: {editor.enter} new line, {editor.save} saves"),
         ("", "{editor.cancel} closes either and keeps what you wrote as a draft; empty the box to drop it"),
-        ("{card.labels}", "labels: enter puts one on or takes it off; type a new name to create one"),
+        ("{card.labels}", "labels: enter puts one on or takes it off; type a new name to create one; "
+                           "{popup.edit} renames, recolours or deletes the highlighted one"),
         ("{card.members}", "members: enter puts a board member on the card or takes them off"),
         ("{card.join} {card.watch}", "join the card or leave it; watch it or stop watching (👀 marks a watched card)"),
+        ("{card.fields}", "custom fields: pick one of the board's fields and set this card's value (a tick box "
+                          "ticks at once; a value can be cleared)"),
+        ("{card.history}", "the card's history: its last 50 actions, newest first; type to filter"),
+        ("{board.history}", "the board's history, the same; enter opens the card a row is about",
+         {"browser", "triage"}),
+        ("{card.cover}", "cover: pick a colour or one of the card's images, or remove it"),
+        ("{card.vote}", "vote for the card, or take your vote back (the Voting Power-Up; 👍 shows the votes)"),
+        ("{card.stickers}", "stickers: enter puts one of Trello's free stickers on the card, or takes one off"),
         ("{card.checklist}", "checklist: enter ticks or unticks an item; type new text to add an item or a "
                              "checklist"),
         ("{app.done_items}", "show or hide the ticked items of every checklist (hidden at first; remembered)",
          {"browser", "mywork", "card"}),
-        ("{card.attachments}", "attachments: enter opens one in the browser, where you can save a file "
-                               "({attachments.save} reminds you), {popup.copy_link} copies its link; attach a file, "
-                               "or paste a URL to attach a link"),
+        ("{card.attachments}", "attachments: enter opens one in the browser, {attachments.save} saves a "
+                               "file, {popup.edit} renames or deletes one, {popup.copy_link} copies its link; "
+                               "attach a file, or paste a URL to attach a link"),
         ("{card.reply}", "reply to a comment: it starts with a quote of it and @mentions its author; for a long "
                          "one, pick what to quote"),
         ("{card.react}", "react to a comment: pick it, then an emoji; enter on one you gave takes it off"),
@@ -94,6 +103,7 @@ KEYS = [
     ("Lists", {"browser", "triage"}, [
         ("{board.list_actions}", "menu for the list: new list after it, rename, archive (asks first), move to the "
                                  "start or end"),
+        ("{board.watch}", "watch the board, or the highlighted list, or stop watching it (👀 marks what you watch)"),
         ("{board.list_up} {board.list_down}", "move the list one place towards the start, the end"),
         ("", "the menu's rows are commands too: {board.new_list} {board.rename_list} {board.archive_list} "
              "{board.list_first} {board.list_last}"),
@@ -117,6 +127,8 @@ KEYS = [
         ("{picker.down} {picker.up}", "down, up"),
         ("enter {picker.close}", "choose, cancel"),
         ("{boards.star} {boards.close}", "board picker: star, close the board (asks first); a new name makes one"),
+        ("{popup.edit}", "in the checklist, label and attachment popups, a menu for the highlighted row: rename, "
+                         "delete, and for a check item its due date, assignee and place; for a label its colour"),
     ]),
     ("", None, [
         ("{app.help}", "close this"),

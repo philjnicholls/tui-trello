@@ -209,6 +209,50 @@ def test_retired_settings_are_named_before_a_login_starts(monkeypatch, capsys) -
     assert "TRELLO_TOKEN is set but no longer used" in err
 
 
+def test_the_retired_warning_is_said_once_when_a_login_follows(monkeypatch, capsys) -> None:
+    """The line is printed before the login; the app's start-up toast, which shows `settings.warnings`, mustn't say it
+    again."""
+    monkeypatch.setenv("TRELLO_TOKEN", "T")
+    tokens = auth.OAuth2Tokens("A", "R", time.time() + 3600)
+
+    async def login_oauth2(**kwargs):
+        return tokens
+
+    async def whoami(auth_, transport=None):
+        return "Ada Lovelace (@ada)"
+
+    monkeypatch.setattr(auth, "login_oauth2", login_oauth2)
+    monkeypatch.setattr(auth, "whoami", whoami)
+    monkeypatch.setattr("tui_trello.backend.trello.TrelloBackend", lambda auth_: auth_)
+    settings = cli.Settings.load()
+    assert any("TRELLO_TOKEN" in w for w in settings.warnings)
+    cli.trello_backend(settings)
+    assert capsys.readouterr().err.count("TRELLO_TOKEN is set but no longer used") == 1
+    assert not any("TRELLO_TOKEN" in w for w in settings.warnings) and settings.retired == []
+
+
+def test_a_logged_in_user_still_gets_the_retired_warning_once(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("TRELLO_TOKEN", "T")
+    settings = cli.Settings.load()
+    path = auth.credentials_path()
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"access_token": "A", "refresh_token": "R", "expires_at": time.time() + 3600}))
+    monkeypatch.setattr("tui_trello.backend.trello.TrelloBackend", lambda auth_: auth_)
+    cli.trello_backend(settings)
+    assert sum("TRELLO_TOKEN" in w for w in settings.warnings) == 1
+
+
+def test_keys_prints_the_key_warnings_and_not_other_warnings_that_look_like_them(tmp_path, monkeypatch, capsys) -> None:
+    write_config(tmp_path, "keys = 1\n")
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["keys"])
+    assert exit_.value.code == 1 and "[keys] must be a table" in capsys.readouterr().err
+    monkeypatch.setattr(cli.Settings, "load", classmethod(lambda cls: cls(warnings=["[keys] only looks like one"])))
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["keys"])
+    assert exit_.value.code == 0 and capsys.readouterr().err == ""
+
+
 def test_no_remote_makes_no_request(started, monkeypatch) -> None:
     monkeypatch.setattr(RemoteFiles, "refresh", lambda *a, **k: pytest.fail("fetched with --no-remote"))
     cli.main(["--no-remote", "--demo"])

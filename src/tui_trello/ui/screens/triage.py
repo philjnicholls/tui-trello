@@ -63,7 +63,7 @@ class TriageScreen(BoardScreen):
 
     def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        for label, width in [("List", 12), ("Card", None), ("Labels", 18), ("Due", 9), ("✎", 3), (render.BELL, 3),
+        for label, width in [("List", 12), ("Card", None), ("Labels", 18), ("Due", 13), ("✎", 3), (render.BELL, 3),
                              ("Who", 8)]:
             table.add_column(label, width=width, key=label)
 
@@ -95,7 +95,7 @@ class TriageScreen(BoardScreen):
         if current and current.id in ids:
             table.move_cursor(row=ids.index(current.id))
         self.query_one("#status", Static).update(Text.assemble(
-            visual(Text(with_emoji(snapshot.board.name), style="bold")),
+            visual(Text(with_emoji(snapshot.board.name), style="bold")), " 👀" if snapshot.board.subscribed else "",
             f"  {len(self.rows)}/{len(snapshot.cards)} cards",
             ("  sort: ", "dim"), self.sort, (f"  filter: {self.query_text}" if self.query_text else "", "yellow"),
         ))

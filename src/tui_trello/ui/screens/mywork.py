@@ -27,7 +27,7 @@ from tui_trello.ui.widgets.spinner import Spinner
 
 GROUP_STYLES = {"Overdue": "bold red", "Today": "bold yellow", "Done": "bold green"}
 LOCATION_WIDTH = 30
-DUE_WIDTH = 9
+DUE_WIDTH = 13
 BADGES_WIDTH = 18
 GAPS = 6
 

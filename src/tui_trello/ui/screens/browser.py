@@ -82,7 +82,8 @@ class BrowserScreen(BoardScreen):
         unread = self.app.store.unread_by_card()
         self.drafted = self.app.store.lists_with_card_drafts()
         lists.set_options(
-            Option(Text.assemble(visual(with_emoji(lst.name)), (f"  {self.count(lst.id)}", "dim"),
+            Option(Text.assemble(visual(with_emoji(lst.name)), " 👀" if lst.subscribed else "",
+                                 (f"  {self.count(lst.id)}", "dim"),
                                  (" ✐" if lst.id in self.drafted else "", "yellow"), "  ",  # an unsent new card
                                  render.unread_badge(sum(unread[c.id] for c in self.matching(lst.id)))), id=lst.id)
             for lst in snapshot.lists
@@ -136,7 +137,7 @@ class BrowserScreen(BoardScreen):
     def update_crumbs(self) -> None:
         if snapshot := self.snapshot:
             card = self.current_card()
-            parts = [with_emoji(snapshot.board.name),
+            parts = [with_emoji(snapshot.board.name) + (" 👀" if snapshot.board.subscribed else ""),
                      with_emoji(snapshot.list_named(self.list_id)) if self.list_id else ""]
             if card and self.query_one("#cards", OptionList).has_focus:
                 parts.append(with_emoji(card.name))

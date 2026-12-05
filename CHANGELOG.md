@@ -20,6 +20,54 @@ All notable changes to tui-trello are listed here, newest first. The format foll
   `alt+c` closes it (asks first). Closing the open board leaves the browser and triage empty until you pick another.
 - `P`, `H`, `<` and `>` are new default keys: a `[keys]` override that already uses one of them is refused, so move it
   to another key.
+- Dates and times: a card due today shows its time (`◷ 17:00`), a card due next year its year, and the card pane has a
+  dates line (due with how long until it, start, when the card was made, last activity). Comment headers show the
+  local time, how long ago, and "edited" for a comment that was.
+- Checklists: `ctrl+r` in the `x` popup opens a menu for the highlighted row: rename an item, give it a due date or an
+  assignee, move it up, down, to the top or bottom, delete it (asks first), and rename, move or delete its checklist.
+  An empty checklist has a row of its own. Due dates and assignees show in the popup and the card pane; Trello may
+  refuse them on a free workspace, and says so.
+- Attachments: `ctrl+r` in the `a` popup renames or deletes an attachment (asks first), and saves an upload; `ctrl+s`
+  saves an upload again (asks where, starting in `~/Downloads`, and before replacing a file). If Trello refuses the
+  app's login the file, the popup says how to save it from the browser and stops asking for the session. Trello
+  documents no way to rename an attachment: if it refuses, the name stays and the toast says so.
+- Labels: `ctrl+r` in the `t` popup renames, recolours or deletes (asks first) a label, shown at once on every card
+  that has it.
+- Custom fields: the card pane lists the board's custom fields with the card's values, and `F` sets them (text,
+  number, date, tick box, list; a value can be cleared).
+- History: `i` shows what happened to a card, `I` (in the browser and triage) what happened on the board: the last 50
+  actions, newest first, each with the local time and how long ago; enter on a board row opens its card.
+- Watching: `W` in the browser and triage watches the board or the highlighted list, or stops; 👀 marks what you
+  watch, in the top bar, the board picker and the lists column.
+- Covers: `O` sets a card's cover (a colour or one of its images) or removes it; the browser draws a colour cover as a
+  bar above the name and an image cover as 🖼.
+- Voting: `V` votes for a card or takes the vote back (the Voting Power-Up); cards show `👍3`, bold when one vote is
+  yours. On a board without the Power-Up Trello refuses, and the toast says so.
+- Stickers: the card pane shows a card's stickers as emoji, and `K` puts Trello's free stickers on a card or takes
+  them off.
+- Arabic letters are joined by the app (`[ui] arabic_shaping = false` turns it off, for a font without the joined
+  forms), so terminals that shape by themselves no longer join them to the wrong neighbour.
+- The demo has an example of every feature, the README has a tour of annotated screenshots, and `docs/screenshots/
+  demo.gif` shows the new features.
+- `F`, `i`, `I`, `W`, `O`, `V`, `K` and `ctrl+r` (in the checklist, label and attachment popups) are new default keys:
+  a `[keys]` override that already uses one of them is refused, so move it to another key.
+
+### Changed
+
+- Every date is shown in local time, the due badge too (it was UTC): a card due at 07:00 on the 6th in Singapore shows
+  `06 Dec`, and a card whose due time has passed is red even later the same day. Badges, the link list, comment
+  pickers and attachment rows use the same form. The Due column in triage and my work is four cells wider.
+- `ctrl+s` in the attachments popup saves the upload (it only explained how to save it from the browser).
+- The demo's labels have an id of their own on each board, as Trello's do, and a card moved to another board keeps the
+  labels with the same name and colour.
+
+### Fixed
+
+- The warning about retired settings (`TRELLO_TOKEN`, `[trello] token`, ...) was shown twice in one launch: on the
+  command line before the login, and again in the app. It is said once.
+- A malformed newsfeed reply (a protocol or decoding error) left the stored ETag in place; only a connect error or a
+  timeout keeps it now.
+- `tui-trello keys` picked out `[keys]` problems by their message prefix; they are kept in a list of their own.
 
 ## [0.2.0] - 2026-11-27
 

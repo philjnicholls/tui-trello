@@ -115,3 +115,36 @@ def editable(value: datetime) -> str:
 def to_api(value: datetime | None) -> str | None:
     """Trello's form: UTC, `2026-12-03T04:00:00.000Z`."""
     return None if value is None else value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def compact(value: datetime, now: datetime) -> str:
+    """A date for a narrow badge, in local time: `17:00` if it is today, `05 Dec` this year, `05 Dec 2027` otherwise."""
+    local, today = value.astimezone(), now.astimezone()
+    if local.date() == today.date():
+        return f"{local:%H:%M}"
+    return f"{local:%d %b}" if local.year == today.year else f"{local:%d %b %Y}"
+
+
+def stamp(value: datetime, now: datetime) -> str:
+    """A moment, in local time: `05 Dec 14:03`, with the year when it isn't this year."""
+    local = value.astimezone()
+    if local.year != now.astimezone().year:
+        return f"{local:%d %b} {local.year} {local:%H:%M}"
+    return f"{local:%d %b %H:%M}"
+
+
+def relative(value: datetime, now: datetime) -> str:
+    """How long ago or until: `just now`, `5 minutes ago`, `in 3 hours`, `2 days ago`, `in 3 weeks`."""
+    seconds = int((value - now).total_seconds())
+    size = abs(seconds)
+    if size < 60:
+        return "just now"
+    for name, length, limit in (("minute", 60, 3600), ("hour", 3600, 86400), ("day", 86400, 14 * 86400),
+                                ("week", 7 * 86400, 60 * 86400), ("month", 30 * 86400, 365 * 86400)):
+        if size < limit:
+            unit, n = name, size // length
+            break
+    else:
+        unit, n = "year", size // (365 * 86400)
+    words = f"{n} {unit}{'s' if n != 1 else ''}"
+    return f"in {words}" if seconds > 0 else f"{words} ago"

@@ -249,6 +249,27 @@ async def test_offline_keeps_the_etag(tmp_path) -> None:
     assert json.loads((tmp_path / "meta.json").read_text())["etags"] == {NEWS_FILE: '"1"'}
 
 
+@pytest.mark.parametrize("error, kept", [
+    (httpx.ConnectError("no network"), True), (httpx.ReadTimeout("slow"), True),
+    (httpx.RemoteProtocolError("cut short"), False), (httpx.LocalProtocolError("bad"), False),
+    (httpx.ProxyError("proxy"), True), (httpx.ReadError("reset"), True),
+    (httpx.UnsupportedProtocol("no scheme"), True), (httpx.DecodingError("not gzip"), False),
+])
+async def test_no_reply_keeps_the_etag_and_a_bad_reply_drops_it(tmp_path, error, kept) -> None:
+    server = Server()
+    files = RemoteFiles(tmp_path, server.transport)
+    await files.refresh()
+
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise error
+
+    files.transport = httpx.MockTransport(fail)
+    await files.refresh(force=True)
+    etags = json.loads((tmp_path / "meta.json").read_text())["etags"]
+    assert etags == ({NEWS_FILE: '"1"'} if kept else {})
+    assert len(files.news()) == 2  # the last good copy stays either way
+
+
 async def test_a_failed_fetch_forgets_the_etag(tmp_path) -> None:
     server = Server()
     files = RemoteFiles(tmp_path, server.transport)
