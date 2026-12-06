@@ -7,6 +7,8 @@ All notable changes to tui-trello are listed here, newest first. The format foll
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
 ### Added
 
 - Lists: `H` opens a menu for the list (new list after it, rename, archive, move to the start or end), and `<` and
@@ -114,6 +116,7 @@ First public release.
 - News about tui-trello, shown with `N`, read from the public repository (turn off with `[remote] enabled = false` or
   `--no-remote`).
 
-[Unreleased]: https://github.com/philjnicholls/tui-trello/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/philjnicholls/tui-trello/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/philjnicholls/tui-trello/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/philjnicholls/tui-trello/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/philjnicholls/tui-trello/releases/tag/v0.1.0
